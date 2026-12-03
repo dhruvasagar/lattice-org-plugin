@@ -761,6 +761,44 @@ title when there is none, and removed when you clear the tags — and
 creating it at the very top if there is none. That drawer is where an
 org-roam note keeps its `:ID:`, aliases and properties.
 
+### Allowed values
+
+A property can be given a fixed vocabulary, as in emacs: `NAME_ALL` lists the
+values `NAME` may take. `:org-set-property` then offers a picker over them
+instead of asking you to type one, so `moderat` and `Moderate` never get into
+your notes. The values come from the first place that declares them:
+
+1. a `:NAME_ALL:` property on the headline, or on any headline above it;
+2. a `:NAME_ALL:` in the drawer that opens the file;
+3. a `#+PROPERTY: NAME_ALL …` line in the file;
+4. `org.global-properties`, for every file.
+
+```toml
+[org]
+global-properties = [
+  "EVIDENCE_ALL consensus strong moderate weak hypothesis",
+  "STATUS_ALL seed draft evergreen \"in review\"",
+]
+```
+
+Each element is what would follow `#+PROPERTY:`, so a line copied out of an
+org file means the same thing here. Values are separated by spaces; quote one
+that contains a space.
+
+The set is the rule: a value outside it is refused, however it arrives. Put
+`:ETC` among the values to allow others as well. The picker then offers a
+`Use: …` row with whatever you typed.
+
+| | |
+|---|---|
+| `<S-Right>` `<S-Left>` | on a property line, step it to the next / previous allowed value |
+| `:org-property-next-allowed-value [NAME]` | the same for `NAME` on the entry at point, or the property on the cursor's line |
+| `:org-property-previous-allowed-value [NAME]` | |
+
+Stepping wraps at either end. An unset property starts at the first value
+going forward, or the last going back. Off a property line `<S-Right>` and
+`<S-Left>` are not org's, and do what they do anywhere else.
+
 ### Declaring your states
 
 `org.todo-keywords` takes emacs' `org-todo-keywords` syntax, a list with one

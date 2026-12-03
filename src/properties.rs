@@ -200,6 +200,84 @@ fn set_in_drawer_at(
     }
 }
 
+/// The value of `key` in the drawer opening at `first`, or `None` when there
+/// is no drawer there or it does not declare `key`. Trimmed; an empty value
+/// is `Some("")`, which is a value org distinguishes from absence.
+fn value_in_drawer_at(
+    line: &dyn Fn(u32) -> Option<String>,
+    first: u32,
+    key: &str,
+) -> Option<String> {
+    if !line(first).is_some_and(|text| opens_drawer(&text)) {
+        return None;
+    }
+    let mut i = first + 1;
+    while let Some(text) = line(i) {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case(":end:") || trimmed.starts_with('*') {
+            return None;
+        }
+        if declares(&text, key) {
+            let rest = trimmed.strip_prefix(':')?.split_once(':')?.1;
+            return Some(rest.trim().to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `key` on the entry at `headline_line`, read from its drawer.
+pub fn entry_property(
+    line: &dyn Fn(u32) -> Option<String>,
+    headline_line: u32,
+    key: &str,
+) -> Option<String> {
+    value_in_drawer_at(line, drawer_line_for(line, headline_line), key)
+}
+
+/// `key` on the file, read from the drawer that opens it.
+pub fn file_property(line: &dyn Fn(u32) -> Option<String>, key: &str) -> Option<String> {
+    value_in_drawer_at(line, 0, key)
+}
+
+/// The name of the property on line `n`, when `n` is a line inside a
+/// properties drawer: what `S-<right>` on a property line steps.
+///
+/// The drawer is found by walking up to its opener, stopping at an `:END:` or
+/// a headline, so a `:KEY:` line in any other drawer, or in prose, is not a
+/// property line.
+pub fn property_at(line: &dyn Fn(u32) -> Option<String>, n: u32) -> Option<String> {
+    let text = line(n)?;
+    let trimmed = text.trim();
+    let name = trimmed.strip_prefix(':')?.split_once(':')?.0.trim();
+    if name.is_empty()
+        || name.contains(char::is_whitespace)
+        || name.eq_ignore_ascii_case("properties")
+        || name.eq_ignore_ascii_case("end")
+    {
+        return None;
+    }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let above = line(i)?;
+        let above = above.trim();
+        if opens_drawer(above) {
+            return Some(name.to_string());
+        }
+        // Another drawer's opener (`:LOGBOOK:`), its end, or a headline: the
+        // line is not in a properties drawer.
+        let opens_other = above
+            .strip_prefix(':')
+            .and_then(|rest| rest.strip_suffix(':'))
+            .is_some_and(|name| !name.is_empty() && !name.contains(':'));
+        if opens_other || above.starts_with('*') {
+            return None;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +286,31 @@ mod tests {
     fn lines(text: &str) -> impl Fn(u32) -> Option<String> + '_ {
         let owned: Vec<String> = text.lines().map(str::to_string).collect();
         move |n: u32| owned.get(n as usize).cloned()
+    }
+
+    #[test]
+    fn values_are_read_from_the_entry_and_the_file_drawer() {
+        let l = lines(":PROPERTIES:\n:STATUS_ALL: seed draft\n:END:\n* H\n:PROPERTIES:\n:Status:   draft\n:EMPTY:\n:END:\n");
+        assert_eq!(
+            file_property(&l, "status_all"),
+            Some("seed draft".to_string())
+        );
+        assert_eq!(entry_property(&l, 3, "STATUS"), Some("draft".to_string()));
+        assert_eq!(entry_property(&l, 3, "EMPTY"), Some(String::new()));
+        assert_eq!(entry_property(&l, 3, "MISSING"), None);
+        assert_eq!(file_property(&l, "STATUS"), None);
+    }
+
+    /// Only a line inside a properties drawer is a property line.
+    #[test]
+    fn a_property_line_is_one_inside_a_drawer() {
+        let l = lines("* H\n:PROPERTIES:\n:STATUS: seed\n:END:\n:STATUS: not\n:LOGBOOK:\n:NOTE: x\n:END:\n* I\n:LOGBOOK:\n:NOTE: y\n");
+        assert_eq!(property_at(&l, 2), Some("STATUS".to_string()));
+        assert_eq!(property_at(&l, 1), None, "the opener");
+        assert_eq!(property_at(&l, 4), None, "after :END:");
+        assert_eq!(property_at(&l, 6), None, "another drawer");
+        assert_eq!(property_at(&l, 0), None, "a headline");
+        assert_eq!(property_at(&l, 10), None, "an unclosed other drawer");
     }
 
     #[test]

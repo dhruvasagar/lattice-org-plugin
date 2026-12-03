@@ -256,6 +256,7 @@ mod list;
 mod org_date;
 // OA.25: the line below a headline, and the rules for writing one field of it
 // without destroying the others.
+mod allowed_values;
 mod complete;
 mod filetags;
 mod planning;
@@ -519,6 +520,12 @@ const REFILE_TO: u32 = 34;
 /// this id and the action names it in `Effect::OpenPicker`, and a typo between
 /// the two would be a chord that opens nothing.
 const REFILE_PICKER: &str = "org-refile";
+/// A property's allowed values, offered when `:org-set-property` asks for one.
+const PROPERTY_VALUES_PICKER: &str = "org-property-values";
+/// The same, for a set that admits others (`:ETC`): the picker's create row
+/// takes a typed value. A separate source because the create row is declared
+/// per source, and a restricted set must not offer a row it would refuse.
+const PROPERTY_VALUES_ETC_PICKER: &str = "org-property-values-etc";
 
 /// `org-refile-targets`' `:maxlevel`. Three is deep enough to reach the
 /// headings people actually file under and shallow enough that the list stays
@@ -592,6 +599,13 @@ const ROAM_BACKLINKS: u32 = 52;
 const ROAM_CAPTURE: u32 = 331;
 /// The title prompt a new-note template asks from `:org-roam-capture`.
 const ROAM_CAPTURE_TITLE_SUBMIT: u32 = 332;
+/// `:org-property-next-allowed-value [NAME]` / `-previous-`.
+const PROPERTY_NEXT_ALLOWED: u32 = 333;
+const PROPERTY_PREVIOUS_ALLOWED: u32 = 334;
+/// `S-<right>` / `S-<left>`: step the property on the cursor's line, or
+/// decline.
+const SHIFT_RIGHT: u32 = 335;
+const SHIFT_LEFT: u32 = 336;
 /// OR.10 — the journal. Four commands and one date, so four callbacks rather
 /// than one taking a keyword: each is separately bindable, separately
 /// completable and separately documented, which is what makes `<leader>ondy`
@@ -1794,6 +1808,27 @@ impl Guest for Component {
                 create_label: None,
             },
         );
+        // A property's allowed values, for `:org-set-property` to choose from:
+        // restricted, and open (`:ETC`), which differ only in the create row.
+        for (id, create_label) in [
+            (PROPERTY_VALUES_PICKER, None),
+            (PROPERTY_VALUES_ETC_PICKER, Some("Use: %s".to_string())),
+        ] {
+            lattice::plugin_host::picker_registry::register_picker_source(
+                &lattice::plugin_host::types::PickerSourceSpec {
+                    id: id.to_string(),
+                    doc: "A property's allowed values, to set it to".to_string(),
+                    args_schema: Vec::new(),
+                    args_hint: "<property> <value>…".to_string(),
+                    // The values are the arguments: nothing changes while it
+                    // is open.
+                    live: false,
+                    rooted: false,
+                    delete_command: None,
+                    create_label,
+                },
+            );
+        }
         // CD.5: the capture drafts in the store.
         lattice::plugin_host::picker_registry::register_picker_source(
             &lattice::plugin_host::types::PickerSourceSpec {
@@ -1845,6 +1880,20 @@ impl Guest for Component {
         // cost of the one property this option was ported to have. What TC.7
         // changed is the container: `:describe-option` says `list<string>`, and
         // a TOML array is what a user writes.
+        // Org's `org-global-properties`, each element in `#+PROPERTY:` syntax:
+        // a pasted `#+PROPERTY:` line keeps its meaning, and `NAME_ALL` is how
+        // org declares a vocabulary.
+        let _ = crate::config_shape::register_option::<Vec<String>>(
+            "global-properties",
+            &Vec::new(),
+            "Properties for every org file, one per element in `#+PROPERTY:` \
+             syntax. `NAME_ALL` declares NAME's allowed values, which \
+             `:org-set-property` offers and `S-<right>` / `S-<left>` step \
+             through:\n\n\
+             \x20 \"STATUS_ALL seed draft evergreen\"\n\n\
+             An entry's, its ancestors', or its file's own `NAME_ALL` wins. \
+             `:ETC` among the values allows others too.",
+        );
         let _ = crate::config_shape::register_option::<Vec<String>>(
             "todo-keywords",
             &DEFAULT_TODO_KEYWORDS
@@ -2843,6 +2892,11 @@ impl Guest for Component {
                 // one handler.
                 bind("<C-c><C-x>p", "org-set-property"),
                 bind("<leader>op", "org-set-property"),
+                // On a property line these step its allowed values, as in
+                // org; anywhere else they decline, so `S-<right>` keeps its
+                // vim meaning.
+                bind("<S-Right>", "org-shift-right"),
+                bind("<S-Left>", "org-shift-left"),
                 bind("<C-c>,", "org-priority-cycle"),
             ],
             target_language: None,
@@ -3640,6 +3694,46 @@ impl Guest for Component {
             &spec(),
             SET_PROPERTY_VALUE,
         );
+        register_action(
+            "org-shift-right",
+            "On a property line, step the property to its next allowed value",
+            &spec(),
+            SHIFT_RIGHT,
+        );
+        register_action(
+            "org-shift-left",
+            "On a property line, step the property to its previous allowed value",
+            &spec(),
+            SHIFT_LEFT,
+        );
+        for (name, doc, id) in [
+            (
+                "org-property-next-allowed-value",
+                "Step a property of the entry at point to its next allowed value: the \
+                 one named, or the one on the cursor's line",
+                PROPERTY_NEXT_ALLOWED,
+            ),
+            (
+                "org-property-previous-allowed-value",
+                "Step a property of the entry at point to its previous allowed value: \
+                 the one named, or the one on the cursor's line",
+                PROPERTY_PREVIOUS_ALLOWED,
+            ),
+        ] {
+            lattice::plugin_host::grammar::register_ex_command(
+                name,
+                doc,
+                &lattice::plugin_host::types::ExCommandSpec {
+                    latency_class: LatencyClass::Reflex,
+                    accepts_bang: false,
+                    accepts_range: false,
+                    args_schema: Vec::new(),
+                    surface_form: SurfaceForm::Keyword,
+                },
+                AGENDA_PARSE,
+                id,
+            );
+        }
         register_action(
             "org-agenda-view-menu",
             "Change how the agenda is shown \u{2014} span, log mode, clock report",
@@ -9502,9 +9596,20 @@ impl PlanTarget {
     /// `None` when there is no headline to plan against — the cursor is in a
     /// file's preamble, or on an agenda header row rather than an entry.
     fn resolve(ctx: &ActionContext, doc: &Document, tree: Option<&TreeSnapshot>) -> Option<Self> {
+        Self::resolve_at(ctx.buffer_id, ctx.cursor, doc, tree)
+    }
+
+    /// [`Self::resolve`] for a seam that has the buffer and cursor but no
+    /// [`ActionContext`] — an ex-command.
+    fn resolve_at(
+        buffer_id: u32,
+        cursor: Position,
+        doc: &Document,
+        tree: Option<&TreeSnapshot>,
+    ) -> Option<Self> {
         // The agenda first: `row_source` answering `Some` is what says this is
         // a composed view, and there the headline is the row, already located.
-        if let Some(loc) = row_source(ctx) {
+        if let Some(loc) = host_services::excerpt_source(u64::from(buffer_id), cursor.line) {
             return Some(PlanTarget {
                 buffer: loc.buffer,
                 headline: loc.line,
@@ -9517,9 +9622,9 @@ impl PlanTarget {
         }
         let line = |n: u32| doc.line(n);
         let hl = headline::Headlines::new(tree, &line, doc.line_count());
-        let (start, _) = hl.enclosing(ctx.cursor.line)?;
+        let (start, _) = hl.enclosing(cursor.line)?;
         Some(PlanTarget {
-            buffer: ctx.buffer_id,
+            buffer: buffer_id,
             headline: start,
             next: doc.line(start + 1),
             from_source: false,
@@ -9699,7 +9804,7 @@ fn set_property_prompt(
     doc: &Document,
     tree: Option<&TreeSnapshot>,
 ) -> Vec<Effect> {
-    if PlanTarget::resolve(ctx, doc, tree).is_none() && !at_file_level(ctx, doc, tree) {
+    if PropEntry::at(ctx.buffer_id, ctx.cursor, doc, tree).is_none() {
         return vec![Effect::Echo(EchoPayload {
             level: EchoLevel::Warn,
             text: "org: not inside a headline — a property goes on an entry".to_string(),
@@ -9756,18 +9861,182 @@ fn set_property_write(
         return vec![Effect::None];
     };
     let value = submitted_text(args).unwrap_or_default().trim().to_string();
-    if let Some(target) = PlanTarget::resolve(ctx, doc, tree) {
-        let line = |n: u32| target.line(n, doc);
-        let edit = properties::set_entry_property(&line, target.headline, key.trim(), &value);
-        return apply_property_edit(target.buffer, edit, &line, ctx.cursor);
-    }
     // Above the first headline the entry is the file: its own drawer.
-    if at_file_level(ctx, doc, tree) {
-        let line = |n: u32| doc.line(n);
-        let edit = properties::set_file_property(&line, key.trim(), &value);
-        return apply_property_edit(ctx.buffer_id, edit, &line, ctx.cursor);
+    let Some(entry) = PropEntry::at(ctx.buffer_id, ctx.cursor, doc, tree) else {
+        return vec![Effect::None];
+    };
+    let key = key.trim();
+    // Org's rule, whatever path the value came by: with allowed values and no
+    // `:ETC`, nothing else is written.
+    if let Some(allowed) = entry.allowed(key, doc) {
+        if !allowed.admits(&value) {
+            return vec![Effect::Echo(EchoPayload {
+                level: EchoLevel::Warn,
+                text: format!(
+                    "org: `{value}` is not an allowed value of {key} ({})",
+                    allowed.values.join(" ")
+                ),
+            })];
+        }
     }
-    vec![Effect::None]
+    let line = |n: u32| entry.line(n, doc);
+    let edit = entry.set(key, &value, doc);
+    apply_property_edit(entry.buffer(), edit, &line, ctx.cursor)
+}
+
+/// The name was typed: offer the property's allowed values when it has them,
+/// else ask for the value.
+fn set_property_value_choice(
+    ctx: &ActionContext,
+    doc: &Document,
+    tree: Option<&TreeSnapshot>,
+) -> Vec<Effect> {
+    let key = submitted_text(&ctx.args)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if key.is_empty() {
+        return vec![Effect::None];
+    }
+    let allowed = PropEntry::at(ctx.buffer_id, ctx.cursor, doc, tree)
+        .and_then(|entry| entry.allowed(&key, doc));
+    let Some(allowed) = allowed else {
+        return set_property_value_prompt(&ctx.args);
+    };
+    let source = if allowed.etc {
+        PROPERTY_VALUES_ETC_PICKER
+    } else {
+        PROPERTY_VALUES_PICKER
+    };
+    let mut args = vec![key];
+    args.extend(allowed.values);
+    vec![Effect::OpenPicker(
+        lattice::plugin_host::types::OpenPickerPayload {
+            source: source.to_string(),
+            args,
+            root: None,
+            fill_action: None,
+            query: None,
+        },
+    )]
+}
+
+thread_local! {
+    /// The property the open value picker sets.
+    ///
+    /// A row carries its key in its routing, but the create row is the
+    /// picker's own and carries only the typed text, and `accept` is not
+    /// handed the picker's arguments. So `init` keeps the key here for it:
+    /// one picker is open at a time, and every open rewrites it.
+    static VALUE_PICKER_KEY: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The invocation that sets property `key` to `value` — the value hop's own
+/// action, so a picked value passes the same allowed-value check a typed one
+/// does.
+fn set_property_command(value: String, key: String) -> lattice::plugin_host::types::CommandRef {
+    use lattice::plugin_host::types::ArgValue;
+    lattice::plugin_host::types::CommandRef {
+        id: "org-set-property-value".to_string(),
+        args: Args::List(vec![ArgValue::String(value), ArgValue::String(key)]),
+    }
+}
+
+/// The value picker's rows: `args` is `[key, values…]`, as
+/// [`set_property_value_choice`] packs them.
+fn property_value_rows(
+    args: &[String],
+) -> Vec<exports::lattice::plugin_host::picker_source::CandidatePair> {
+    use lattice::plugin_host::types::{CandidateData, CandidateKind, RawCandidate, RoutingPayload};
+    let [key, values @ ..] = args else {
+        return Vec::new();
+    };
+    VALUE_PICKER_KEY.with(|k| *k.borrow_mut() = Some(key.clone()));
+    values
+        .iter()
+        .map(
+            |value| exports::lattice::plugin_host::picker_source::CandidatePair {
+                candidate: RawCandidate {
+                    insert_text: None,
+                    text: value.clone(),
+                    display: value.clone(),
+                    source: Some(PROPERTY_VALUES_PICKER.to_string()),
+                    kind: CandidateKind::Plain,
+                    data: CandidateData::Plain,
+                    annotations: Vec::new(),
+                    display_spans: Vec::new(),
+                },
+                routing: RoutingPayload::InvokeCommand(set_property_command(
+                    value.clone(),
+                    key.clone(),
+                )),
+            },
+        )
+        .collect()
+}
+
+/// A chosen value row, or — for an `:ETC` set — the create row with what was
+/// typed.
+fn property_value_accept(
+    routing: lattice::plugin_host::types::RoutingPayload,
+) -> Result<lattice::plugin_host::types::PickerAcceptOutcome, String> {
+    use lattice::plugin_host::types::{PickerAcceptOutcome, RoutingPayload};
+    match routing {
+        RoutingPayload::InvokeCommand(cmd) => Ok(PickerAcceptOutcome::InvokeCommand(cmd)),
+        RoutingPayload::Create(value) => {
+            let key = VALUE_PICKER_KEY
+                .with(|k| k.borrow().clone())
+                .ok_or_else(|| "org: the value picker lost its property".to_string())?;
+            Ok(PickerAcceptOutcome::InvokeCommand(set_property_command(
+                value.trim().to_string(),
+                key,
+            )))
+        }
+        _ => Err("org: the value picker got a routing token it did not emit".to_string()),
+    }
+}
+
+/// Step a property of the entry at point through its allowed values.
+///
+/// `name` is the property to step; `None` means the property on the cursor's
+/// line, which is what `S-<right>` / `S-<left>` act on. Off a property line
+/// those keys `decline`, so they keep their meaning elsewhere; the
+/// ex-commands say what is missing instead.
+fn step_property(
+    buffer_id: u32,
+    cursor: Position,
+    doc: &Document,
+    tree: Option<&TreeSnapshot>,
+    name: Option<String>,
+    forward: bool,
+    decline: bool,
+) -> Vec<Effect> {
+    let line = |n: u32| doc.line(n);
+    let name = match name.or_else(|| properties::property_at(&line, cursor.line)) {
+        Some(name) => name,
+        None if decline => return vec![Effect::Declined],
+        None => {
+            return roam_warn(
+                "org: not on a property line — name the property: \
+                 `:org-property-next-allowed-value NAME`",
+            )
+        }
+    };
+    let Some(entry) = PropEntry::at(buffer_id, cursor, doc, tree) else {
+        return roam_warn("org: not inside an entry");
+    };
+    let Some(allowed) = entry.allowed(&name, doc) else {
+        return vec![Effect::Echo(EchoPayload {
+            level: EchoLevel::Info,
+            text: format!("org: {name} has no allowed values"),
+        })];
+    };
+    let current = entry.get(&name, doc);
+    let next = allowed.step(current.as_deref(), forward).to_string();
+    let eline = |n: u32| entry.line(n, doc);
+    let edit = entry.set(&name, &next, doc);
+    apply_property_edit(entry.buffer(), edit, &eline, cursor)
 }
 
 /// A [`properties::PropertyEdit`] as the effect that makes it.
@@ -9864,7 +10133,17 @@ fn set_filetags(ctx: &ActionContext, doc: &Document, tags: &str) -> Vec<Effect> 
 /// [`PlanTarget`] answers there), and an agenda header or a non-org buffer has
 /// no file-level entry to edit.
 fn at_file_level(ctx: &ActionContext, doc: &Document, tree: Option<&TreeSnapshot>) -> bool {
-    if row_source(ctx).is_some() {
+    at_file_level_at(ctx.buffer_id, ctx.cursor, doc, tree)
+}
+
+/// [`at_file_level`] for a seam with no [`ActionContext`].
+fn at_file_level_at(
+    buffer_id: u32,
+    cursor: Position,
+    doc: &Document,
+    tree: Option<&TreeSnapshot>,
+) -> bool {
+    if host_services::excerpt_source(u64::from(buffer_id), cursor.line).is_some() {
         return false;
     }
     if !doc
@@ -9875,8 +10154,123 @@ fn at_file_level(ctx: &ActionContext, doc: &Document, tree: Option<&TreeSnapshot
     }
     let line = |n: u32| doc.line(n);
     headline::Headlines::new(tree, &line, doc.line_count())
-        .enclosing(ctx.cursor.line)
+        .enclosing(cursor.line)
         .is_none()
+}
+
+/// The entry a property command acts on: a headline — in a file, or behind an
+/// agenda row — or, above the first headline, the file itself.
+enum PropEntry {
+    Headline(PlanTarget),
+    File { buffer: u32 },
+}
+
+impl PropEntry {
+    fn at(
+        buffer_id: u32,
+        cursor: Position,
+        doc: &Document,
+        tree: Option<&TreeSnapshot>,
+    ) -> Option<PropEntry> {
+        if let Some(target) = PlanTarget::resolve_at(buffer_id, cursor, doc, tree) {
+            return Some(PropEntry::Headline(target));
+        }
+        at_file_level_at(buffer_id, cursor, doc, tree)
+            .then_some(PropEntry::File { buffer: buffer_id })
+    }
+
+    /// The buffer an edit to this entry names.
+    fn buffer(&self) -> u32 {
+        match self {
+            PropEntry::Headline(target) => target.buffer,
+            PropEntry::File { buffer } => *buffer,
+        }
+    }
+
+    /// One line of the document that holds the entry.
+    fn line(&self, n: u32, doc: &Document) -> Option<String> {
+        match self {
+            PropEntry::Headline(target) => target.line(n, doc),
+            PropEntry::File { .. } => doc.line(n),
+        }
+    }
+
+    fn get(&self, key: &str, doc: &Document) -> Option<String> {
+        let line = |n: u32| self.line(n, doc);
+        match self {
+            PropEntry::Headline(target) => properties::entry_property(&line, target.headline, key),
+            PropEntry::File { .. } => properties::file_property(&line, key),
+        }
+    }
+
+    fn set(&self, key: &str, value: &str, doc: &Document) -> properties::PropertyEdit {
+        let line = |n: u32| self.line(n, doc);
+        match self {
+            PropEntry::Headline(target) => {
+                properties::set_entry_property(&line, target.headline, key, value)
+            }
+            PropEntry::File { .. } => properties::set_file_property(&line, key, value),
+        }
+    }
+
+    /// `key`'s allowed values here, from the first source that declares them,
+    /// in org's order: the entry and its ancestors, the file's drawer, a
+    /// `#+PROPERTY:` line, `org.global-properties`.
+    fn allowed(&self, key: &str, doc: &Document) -> Option<allowed_values::Allowed> {
+        let line = |n: u32| self.line(n, doc);
+        let all = format!("{key}_ALL");
+        if let PropEntry::Headline(target) = self {
+            let mut at = Some(target.headline);
+            while let Some(h) = at {
+                if let Some(spec) = properties::entry_property(&line, h, &all) {
+                    return allowed_values::Allowed::parse(&spec);
+                }
+                at = headline::parent_headline(line, h);
+            }
+        }
+        if let Some(spec) = properties::file_property(&line, &all) {
+            return allowed_values::Allowed::parse(&spec);
+        }
+        if let Some(spec) = self.keyword_spec(key, doc) {
+            return allowed_values::Allowed::parse(&spec);
+        }
+        string_list("global-properties")
+            .iter()
+            .find_map(|decl| allowed_values::spec_for(decl, key).map(str::to_string))
+            .and_then(|spec| allowed_values::Allowed::parse(&spec))
+    }
+
+    /// The first `#+PROPERTY: KEY_ALL …` in the entry's file.
+    ///
+    /// A file is read in one call. Behind an agenda row the source is read a
+    /// line at a time, which is the only reach this seam has into it.
+    fn keyword_spec(&self, key: &str, doc: &Document) -> Option<String> {
+        if let PropEntry::Headline(target) = self {
+            if target.from_source {
+                let mut n = 0;
+                while let Some(text) = target.line(n, doc) {
+                    if let Some(spec) = allowed_values::keyword_spec(&text, key) {
+                        return Some(spec.to_string());
+                    }
+                    n += 1;
+                }
+                return None;
+            }
+        }
+        let last = doc.line_count().checked_sub(1)?;
+        let end = doc.line(last).map(|l| l.len() as u32).unwrap_or(0);
+        let text = doc
+            .get_text_range(Range {
+                start: Position { line: 0, byte: 0 },
+                end: Position {
+                    line: last,
+                    byte: end,
+                },
+            })
+            .ok()?;
+        text.lines()
+            .find_map(|l| allowed_values::keyword_spec(l, key).map(str::to_string))
+    }
 }
 
 /// The name the previous hop smuggled through `buffer-name` (OC.3a) — the
@@ -10390,7 +10784,25 @@ impl GrammarCallbacks for Component {
             TODO_NOTE_SUBMIT => Ok(todo_note_submit(&ctx, doc, tree)),
             // OE.2: three hops, one command. See `set_property_prompt`.
             SET_PROPERTY => Ok(set_property_prompt(&ctx, doc, tree)),
-            SET_PROPERTY_KEY => Ok(set_property_value_prompt(&ctx.args)),
+            SET_PROPERTY_KEY => Ok(set_property_value_choice(&ctx, doc, tree)),
+            SHIFT_RIGHT => Ok(step_property(
+                ctx.buffer_id,
+                ctx.cursor,
+                doc,
+                tree,
+                None,
+                true,
+                true,
+            )),
+            SHIFT_LEFT => Ok(step_property(
+                ctx.buffer_id,
+                ctx.cursor,
+                doc,
+                tree,
+                None,
+                false,
+                true,
+            )),
             SET_PROPERTY_VALUE => Ok(set_property_write(&ctx, doc, tree, &ctx.args)),
             SET_TAGS_SUBMIT => {
                 let Some(tags) = submitted_text(&ctx.args) else {
@@ -10761,6 +11173,21 @@ impl GrammarCallbacks for Component {
             // in", and the id crosses as the argument it resolved.
             ROAM_BACKLINKS => Ok(backlinks_at_point(&ctx, doc)),
             ROAM_CAPTURE => Ok(roam_capture(&ctx, doc)),
+            PROPERTY_NEXT_ALLOWED | PROPERTY_PREVIOUS_ALLOWED => {
+                let name = match &ctx.args {
+                    Args::String(n) if !n.trim().is_empty() => Some(n.trim().to_string()),
+                    _ => None,
+                };
+                Ok(step_property(
+                    ctx.buffer_id,
+                    ctx.cursor,
+                    doc,
+                    tree,
+                    name,
+                    callback == PROPERTY_NEXT_ALLOWED,
+                    false,
+                ))
+            }
             ROAM_CREATE_NODE => {
                 let title = match &ctx.args {
                     Args::String(t) if !t.trim().is_empty() => t.trim().to_string(),
@@ -11000,6 +11427,9 @@ impl PickerSource for Component {
         if source == CHOOSE_FILE_PICKER {
             return choose_file_candidates(&args);
         }
+        if source == PROPERTY_VALUES_PICKER || source == PROPERTY_VALUES_ETC_PICKER {
+            return Ok(property_value_rows(&args));
+        }
         // OR.6/OR.9: three sources now share this body. Route first.
         if source == roam_backlinks::BACKLINKS_PICKER {
             return Ok(roam_backlinks::init(&args)?
@@ -11136,6 +11566,9 @@ impl PickerSource for Component {
         }
         if source == roam_find::FIND_NODE_PICKER {
             return roam_find::accept(routing);
+        }
+        if source == PROPERTY_VALUES_PICKER || source == PROPERTY_VALUES_ETC_PICKER {
+            return property_value_accept(routing);
         }
         if source == capture_drafts::DRAFTS_PICKER {
             return match routing {

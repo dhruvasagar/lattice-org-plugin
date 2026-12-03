@@ -19,6 +19,14 @@
   (`C-c C-x p`) writes the drawer that opens the file — where a roam note
   keeps its metadata. Before, one did nothing there and the other said
   "not inside a headline".
+- **Allowed values for properties.** `NAME_ALL` on an entry or its
+  ancestors, in the file's drawer, on a `#+PROPERTY:` line, or in the
+  new `org.global-properties` gives `NAME` a vocabulary.
+  `:org-set-property` then offers a picker over those values and refuses
+  any other unless the set has `:ETC`. `<S-Right>` / `<S-Left>` on a
+  property line step it through the values, as do
+  `:org-property-next-allowed-value [NAME]` and
+  `:org-property-previous-allowed-value [NAME]`.
 
 ### Changed
 - **Babel's keys no longer wait for the plan.** `C-c C-c` in a source

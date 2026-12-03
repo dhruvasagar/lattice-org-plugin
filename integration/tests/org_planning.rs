@@ -68,7 +68,8 @@ fn write_org_plugin_dir(root: &std::path::Path, wasm: &[u8]) {
         dir.join("plugin.toml"),
         "id = \"org\"\n\
          provides = [\"scanned-excerpt-source\", \"multibuffer-view-source\", \"modes\", \
-         \"grammar\", \"language\", \"help\", \"config\", \"transient-source\"]\n\
+         \"grammar\", \"language\", \"help\", \"config\", \"transient-source\", \
+         \"picker-source\"]\n\
          default_modes = [\"org-todo-mode\", \"org-global-mode\"]\n\
          editor_capabilities = [\"tree-sitter\"]\n",
     )
@@ -112,6 +113,8 @@ fn loader_over_editor(editor: &Editor, base: &std::path::Path) -> PluginLoader {
             keymap: Some(editor.keymap.clone()),
             help_topics: Some(editor.help_topics.clone()),
             config_registry: Some(editor.config.clone()),
+            // The property-value picker registers here, as `install` wires it.
+            picker_registry: Some(editor.picker_registry.clone()),
             // OM.13: the TODO menu is a transient, and without somewhere to
             // register the source `<C-c><C-t>` reports `unknown source`.
             transient_registry: editor
@@ -187,16 +190,13 @@ fn press_raw(editor: &mut Editor, keys: &str) -> lattice_host::dispatch::Dispatc
     let expanded = editor.keymap.expand_leader(keys);
     let seq = parse_chord_sequence(&expanded).expect("parses");
     let mut partial: Vec<KeyChord> = Vec::new();
-    let mut resolved = None;
+    let mut outcome = lattice_host::dispatch::DispatchOutcome::default();
+    // The chord has already RUN when this returns: its effects are handed back
+    // rather than the action re-dispatched, which would apply an edit twice.
     for c in seq {
-        resolved = Some(editor.dispatch_chord(c, &mut partial));
+        outcome = editor.dispatch_chord_with_outcome(c, &mut partial).1;
     }
-    match resolved {
-        Some(lattice_host::action::Action::Invoke(inv)) => {
-            editor.dispatch(lattice_host::action::Action::Invoke(inv))
-        }
-        _ => lattice_host::dispatch::DispatchOutcome::default(),
-    }
+    outcome
 }
 
 fn apply_effects(editor: &mut Editor, out: lattice_host::dispatch::DispatchOutcome) -> String {
@@ -217,6 +217,17 @@ fn apply_effects(editor: &mut Editor, out: lattice_host::dispatch::DispatchOutco
             lattice_grammar::Effect::OpenTransient { source, args } => {
                 editor.open_named_transient(source, args);
             }
+            // Its rows are a guest call parked on the async-landed wake, so
+            // the caller settles them after applying this.
+            lattice_grammar::Effect::OpenPicker {
+                source,
+                args,
+                root,
+                fill_action,
+                query,
+            } => {
+                let _ = editor.open_picker_for_effect(source, args, root, fill_action, query);
+            }
             lattice_grammar::Effect::OpenBufferAt {
                 path,
                 position,
@@ -227,19 +238,14 @@ fn apply_effects(editor: &mut Editor, out: lattice_host::dispatch::DispatchOutco
                 editor.run_tick_pending();
                 editor.cursor = position;
             }
-            lattice_grammar::Effect::ApplyEdit {
-                target,
-                edit,
-                cursor,
-            } => {
-                let _ = editor.dispatch(lattice_host::action::Action::ApplyEdit {
-                    target,
-                    edits: vec![edit],
-                    cursor,
-                });
-            }
             _ => {}
         }
+    }
+    // `effects` is a record of what ran; `next_actions` is what is left to
+    // run. An edit the dispatch deferred is there, and only there: replaying
+    // `ApplyEdit` from the record applies an edit the dispatch already made.
+    for action in out.next_actions {
+        let _ = editor.dispatch(action);
     }
     seen_initial
 }
@@ -1819,6 +1825,262 @@ async fn set_tags_above_the_first_headline_edits_filetags() {
     assert_eq!(initial, ":health:work:", "the prompt shows the file's tags");
     submit_prompt(&mut editor, "");
     assert_eq!(text(&editor), note, "cleared, the line goes");
+}
+
+/// The open picker's rows, once its guest call has landed.
+async fn settle_picker(editor: &mut Editor) -> Vec<String> {
+    for _ in 0..settle_budget(80) {
+        editor.run_tick_pending();
+        let rows: Vec<String> = editor
+            .picker
+            .as_ref()
+            .map(|p| p.candidates.iter().map(|c| c.raw.display.clone()).collect())
+            .unwrap_or_default();
+        if !rows.is_empty() {
+            return rows;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Vec::new()
+}
+
+/// Narrow the open picker to `query`, accept the top row, and apply what the
+/// accept ran.
+///
+/// A plugin source's `accept` is a guest call: `do_picker_accept` only starts
+/// it, and `drain_pending_picker_accept` applies the outcome once it lands —
+/// in production the actor's `async_landed` wake drives that. The outcome is
+/// applied there, so nothing is left for the caller to replay.
+async fn pick(editor: &mut Editor, query: &str) {
+    if let Some(picker) = editor.picker.as_mut() {
+        for ch in query.chars() {
+            picker.append_query(ch);
+        }
+        picker.refilter();
+    }
+    let out = editor.do_picker_accept();
+    apply_effects(editor, out);
+    for _ in 0..settle_budget(200) {
+        let _ = editor.drain_pending_picker_accept();
+        editor.run_tick_pending();
+        if editor.pending_picker_accept.is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Set `org.global-properties` to the one declaration `declaration`.
+fn set_global_property(editor: &mut Editor, declaration: &str) {
+    editor
+        .config
+        .parse_and_set_command(&format!("org.global-properties={declaration}"))
+        .expect("the plugin registered `org.global-properties`");
+}
+
+/// With allowed values the value is chosen, not typed: `#+PROPERTY:` declares
+/// them, the picker lists them in order, and the pick is what is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_property_offers_the_allowed_values() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let file = "#+PROPERTY: STATUS_ALL seed draft \"in review\"\n* Note\n";
+    let mut editor = org_editor(base.path(), file).await;
+
+    goto_line(&mut editor, 1);
+    let out = press_raw(&mut editor, "<C-c><C-x>p");
+    apply_effects(&mut editor, out);
+    submit_prompt(&mut editor, "STATUS");
+    assert_eq!(
+        settle_picker(&mut editor).await,
+        vec!["seed", "draft", "in review"],
+        "the declared values, in order"
+    );
+    pick(&mut editor, "review").await;
+    assert_eq!(
+        text(&editor),
+        format!("{file}:PROPERTIES:\n:STATUS:   in review\n:END:\n")
+    );
+}
+
+/// An entry's own `_ALL`, or an ancestor's, wins over the file's and the
+/// global one; with `:ETC` a typed value the set lacks is written too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nearest_allowed_values_win_and_etc_allows_others() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let file = "* Parent\n:PROPERTIES:\n:STATUS_ALL: low high :ETC\n:END:\n** Child\n";
+    let mut editor = org_editor(base.path(), file).await;
+    set_global_property(&mut editor, "STATUS_ALL seed draft");
+
+    goto_line(&mut editor, 4);
+    let out = press_raw(&mut editor, "<C-c><C-x>p");
+    apply_effects(&mut editor, out);
+    submit_prompt(&mut editor, "STATUS");
+    assert_eq!(settle_picker(&mut editor).await, vec!["low", "high"]);
+    // No value matches, so the create row is the one left to accept.
+    pick(&mut editor, "medium").await;
+    assert!(
+        text(&editor).ends_with("** Child\n:PROPERTIES:\n:STATUS:   medium\n:END:\n"),
+        "{:?}",
+        text(&editor)
+    );
+}
+
+/// A restricted set offers no row for a value outside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restricted_set_offers_no_typed_value() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let mut editor = org_editor(base.path(), "* Note\n").await;
+    set_global_property(&mut editor, "STATUS_ALL seed draft");
+
+    goto_line(&mut editor, 0);
+    let out = press_raw(&mut editor, "<C-c><C-x>p");
+    apply_effects(&mut editor, out);
+    submit_prompt(&mut editor, "STATUS");
+    assert_eq!(settle_picker(&mut editor).await, vec!["seed", "draft"]);
+    let picker = editor.picker.as_mut().expect("open");
+    for ch in "final".chars() {
+        picker.append_query(ch);
+    }
+    picker.refilter();
+    let rows: Vec<String> = picker
+        .candidates
+        .iter()
+        .map(|c| c.raw.display.clone())
+        .collect();
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// Without `:ETC` the set is the rule, whatever path a value comes by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_outside_a_restricted_set_is_refused() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let mut editor = org_editor(base.path(), "* Note\n").await;
+    set_global_property(&mut editor, "STATUS_ALL seed draft");
+
+    goto_line(&mut editor, 0);
+    let id = editor
+        .registry
+        .load()
+        .id_by_name("org-set-property-value")
+        .expect("registered");
+    let inv =
+        lattice_grammar::CommandInvocation::of(id).with_args(lattice_grammar::Args::List(vec![
+            lattice_grammar::ArgValue::String("final".to_string()),
+            lattice_grammar::ArgValue::String("STATUS".to_string()),
+        ]));
+    let mut out = lattice_host::dispatch::DispatchOutcome::default();
+    editor.dispatch_invocation(inv, &mut out);
+    apply_effects(&mut editor, out);
+    assert_eq!(text(&editor), "* Note\n", "nothing written");
+    let said = editor
+        .last_message
+        .as_ref()
+        .map(|m| m.text.clone())
+        .unwrap_or_default();
+    assert!(said.contains("not an allowed value"), "{said:?}");
+}
+
+/// `S-<right>` / `S-<left>` on a property line step it through its values,
+/// wrapping; the file's own drawer counts. Off a property line they decline,
+/// and the arrow moves the cursor as it would anywhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shift_arrows_step_a_property_line_and_decline_elsewhere() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let file = ":PROPERTIES:\n:STATUS:   seed\n:END:\n#+title: Note\n";
+    let mut editor = org_editor(base.path(), file).await;
+    set_global_property(&mut editor, "STATUS_ALL seed draft evergreen");
+
+    let step = |editor: &mut Editor, keys: &str| {
+        let out = press_raw(editor, keys);
+        apply_effects(editor, out);
+    };
+    goto_line(&mut editor, 1);
+    step(&mut editor, "<S-Right>");
+    assert!(
+        text(&editor).contains(":STATUS:   draft\n"),
+        "{:?}",
+        text(&editor)
+    );
+    step(&mut editor, "<S-Left>");
+    step(&mut editor, "<S-Left>");
+    assert!(
+        text(&editor).contains(":STATUS:   evergreen\n"),
+        "wrapped back past the first: {:?}",
+        text(&editor)
+    );
+
+    goto_line(&mut editor, 3);
+    let before = text(&editor);
+    step(&mut editor, "<S-Right>");
+    assert_eq!(
+        text(&editor),
+        before,
+        "off a property line nothing is written"
+    );
+    // …because the action declined, which hands the key back to whatever
+    // else binds it, rather than consuming it.
+    let id = editor
+        .registry
+        .load()
+        .id_by_name("org-shift-right")
+        .expect("registered");
+    let mut out = lattice_host::dispatch::DispatchOutcome::default();
+    editor.dispatch_invocation(lattice_grammar::CommandInvocation::of(id), &mut out);
+    assert!(out.declined, "{:?}", out.effects);
+}
+
+/// The ex-command steps a property by name; an unset one starts at the first
+/// value, and one with no allowed values says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ex_command_steps_a_named_property() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let mut editor = org_editor(base.path(), "* Note\nbody\n").await;
+    set_global_property(&mut editor, "EVIDENCE_ALL strong moderate weak");
+
+    let ex = |editor: &mut Editor, line: &str| {
+        let mut out = lattice_host::dispatch::DispatchOutcome::default();
+        editor.execute_ex_line(line, &mut out);
+        apply_effects(editor, out);
+        editor.run_tick_pending();
+    };
+    goto_line(&mut editor, 1);
+    ex(&mut editor, "org-property-previous-allowed-value EVIDENCE");
+    assert_eq!(
+        text(&editor),
+        "* Note\n:PROPERTIES:\n:EVIDENCE: weak\n:END:\nbody\n",
+        "unset, stepping back starts at the last"
+    );
+    ex(&mut editor, "org-property-next-allowed-value MOOD");
+    let said = editor
+        .last_message
+        .as_ref()
+        .map(|m| m.text.clone())
+        .unwrap_or_default();
+    assert!(said.contains("MOOD has no allowed values"), "{said:?}");
 }
 
 /// From the agenda, the drawer lands in the SOURCE file.

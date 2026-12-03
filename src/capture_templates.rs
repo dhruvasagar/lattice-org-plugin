@@ -124,6 +124,15 @@ pub enum Target {
         /// a table. Empty means the date node itself.
         sub_olp: Vec<String>,
     },
+    /// An org-roam node that already exists: the capture lands at the end of
+    /// it — the end of the file for a file node, after the subtree for a
+    /// headline node — found by its `:ID:` when the capture files.
+    ///
+    /// Declared as `kind = "node"` with neither `file` nor `id`: both are the
+    /// node at point, filled in by `:org-roam-capture` through
+    /// [`Self::into_node`] when the capture starts. A template still carrying
+    /// the blank pair has not been given a node and must not file.
+    Node { file: String, id: String },
 }
 
 impl Target {
@@ -137,7 +146,8 @@ impl Target {
             Target::File { file }
             | Target::FileHeadline { file, .. }
             | Target::FileOlp { file, .. }
-            | Target::FileDatetree { file, .. } => file,
+            | Target::FileDatetree { file, .. }
+            | Target::Node { file, .. } => file,
         }
     }
 
@@ -167,9 +177,25 @@ impl Target {
             Target::File { file: f }
             | Target::FileHeadline { file: f, .. }
             | Target::FileOlp { file: f, .. }
-            | Target::FileDatetree { file: f, .. } => *f = file,
+            | Target::FileDatetree { file: f, .. }
+            | Target::Node { file: f, .. } => *f = file,
         }
         out
+    }
+
+    /// Whether this is a `node` target, which files into an existing node
+    /// rather than creating one.
+    pub fn is_node(&self) -> bool {
+        matches!(self, Target::Node { .. })
+    }
+
+    /// A `node` target given the node it files into. Any other shape is
+    /// returned unchanged.
+    pub fn into_node(self, file: String, id: String) -> Target {
+        match self {
+            Target::Node { .. } => Target::Node { file, id },
+            other => other,
+        }
     }
 }
 
@@ -527,6 +553,13 @@ fn resolve_target(
             kind.as_deref().unwrap_or_default()
         ));
     }
+    // A `node` target files into the node at point, which only org-roam has.
+    if kind.as_deref() == Some("node") && list == TemplateList::Capture {
+        return Err(format!(
+            "`{key}`: `kind = \"node\"` is an org-roam target \
+             (it files into the node at point)"
+        ));
+    }
     if head.is_some() && !takes_head {
         return Err(format!(
             "`{key}`: `head` belongs to `kind = \"file+head\"` or \"file+head+olp\""
@@ -562,6 +595,18 @@ fn resolve_target(
             )),
             (Some(_), Some(_)) => Err(format!(
                 "`{key}`: `kind = \"file+head+olp\"` does not take `headline`"
+            )),
+        },
+        // The node is the one at point when the capture starts, so a `file`
+        // here would name a second destination the target cannot use.
+        "node" => match (file.is_empty(), headline, olp) {
+            (true, None, None) => Ok(Target::Node {
+                file,
+                id: String::new(),
+            }),
+            _ => Err(format!(
+                "`{key}`: `kind = \"node\"` takes no `file`, `headline` or `olp` \
+                 (it files into the node at point)"
             )),
         },
         "file" => match (headline, olp) {
@@ -607,7 +652,7 @@ fn resolve_target(
         other => Err(format!(
             "`{key}`: unknown target `kind = \"{other}\"` (expected `file`, \
              `file+headline`, `file+olp`, `file+datetree`, or for org-roam \
-             `file+head` / `file+head+olp`)"
+             `file+head` / `file+head+olp` / `node`)"
         )),
     }?;
     Ok((target, head))
@@ -784,7 +829,8 @@ pub fn from_declared_for(list: TemplateList, raw: Declared) -> Result<ParsedSet,
     // A template with no file takes the folder of the innermost group above
     // it that has `choose`; with none, it has nowhere to file.
     templates.retain_mut(|t| {
-        if !t.target.file().is_empty() {
+        // A `node` target's file is the node at point, never a group's.
+        if !t.target.file().is_empty() || t.target.is_node() {
             return true;
         }
         let folder = groups
@@ -1347,6 +1393,79 @@ mod tests {
         assert_eq!(
             set.templates[0].head.as_deref(),
             Some("#+title: ${title}\n")
+        );
+    }
+
+    fn node_template(list: TemplateList, file: Option<&str>) -> Result<ParsedSet, TemplateError> {
+        from_declared_for(
+            list,
+            vec![
+                RawTemplate {
+                    key: "C".to_string(),
+                    body: Some("- %?".to_string()),
+                    target: Some(RawTarget {
+                        kind: Some("node".to_string()),
+                        file: file.map(str::to_string),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                RawTemplate {
+                    key: "ok".to_string(),
+                    target: Some(RawTarget {
+                        file: Some("~/x.org".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        )
+    }
+
+    /// A roam `node` target has no file of its own: it is kept with a blank one
+    /// for `:org-roam-capture` to fill, not dropped as a template with nowhere
+    /// to file.
+    #[test]
+    fn a_roam_node_target_is_kept_without_a_file() {
+        let set = node_template(TemplateList::Roam, None).expect("resolves");
+        let node = set.by_key("C").expect("the node template survives");
+        assert_eq!(
+            node.target,
+            Target::Node {
+                file: String::new(),
+                id: String::new()
+            }
+        );
+        assert!(set.skipped.is_empty(), "{:?}", set.skipped);
+        assert_eq!(
+            node.target
+                .clone()
+                .into_node("/n.org".into(), "ID-1".into()),
+            Target::Node {
+                file: "/n.org".into(),
+                id: "ID-1".into()
+            }
+        );
+    }
+
+    /// org-capture has no node target, and a `file` beside one names a second
+    /// destination the target cannot use: both are refused by name.
+    #[test]
+    fn a_node_target_is_refused_outside_roam_or_with_a_file() {
+        let set = node_template(TemplateList::Capture, None).expect("the survivor keeps the set");
+        assert!(set.by_key("C").is_none());
+        assert!(
+            set.skipped[0].contains("is an org-roam target"),
+            "{:?}",
+            set.skipped
+        );
+        let set =
+            node_template(TemplateList::Roam, Some("~/x.org")).expect("the survivor keeps the set");
+        assert!(set.by_key("C").is_none());
+        assert!(
+            set.skipped[0].contains("takes no `file`"),
+            "{:?}",
+            set.skipped
         );
     }
 

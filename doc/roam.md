@@ -370,12 +370,13 @@ without `:target`. Its `file` is where the note goes:
   absolute or `~/…` path is used as written.
 - `file = "%<%Y%m%d%H%M%S>-${slug}.org"` is org-roam's own default name.
 
-**Two more target kinds**, org-roam's:
+**Three more target kinds**, two of them org-roam's:
 
 | `kind` | Fields | |
 |---|---|---|
 | `file+head` | `file`, `head`? | `file`, plus `head` written at the top **when the capture creates the file** |
 | `file+head+olp` | `file`, `olp`, `head`? | `file+olp`, with the same `head` rule |
+| `node` | none | the note you are in — see [Capturing into the note you are in](#capturing-into-the-note-you-are-in) |
 
 A capture into a file that already exists writes only the body; its head and
 `:ID:` are already there. Whether the file is new is decided when the draft
@@ -418,11 +419,47 @@ body-file = "~/org-files/roam/templates/pkos-concept.org"
 ```
 
 Keeping templates as org files you edit directly means there is no inlined
-copy in `init.rs` to drift out of step with them. A `body-file` you cannot read
+copy in `init.rs` to drift out of step with them.
+
+**Open a template file with its `:PROPERTIES:` drawer**, before `#+title:`.
+The note's `:ID:` is merged into a drawer that opens the body; a drawer
+anywhere else is a second drawer, and the aliases and properties in it are not
+the note's — not here, and not in emacs, where org-roam writes the `:ID:` above
+the body for the same reason. `ROAM_ALIASES` is space-separated, with
+`"double quotes"` around an alias that has spaces in it. A `body-file` you cannot read
 stops the create with a message naming the template and the path, and nothing
 is written. Reading it needs no extra capability: `fs:write:<prefix>` also
 permits reading under `<prefix>`. A template file outside every granted prefix
 behaves like a missing one.
+
+### Capturing into the note you are in
+
+A `node` target files into the note you are reading instead of making a new
+one — a quote into a book's note, an observation into a concept's:
+
+```toml
+[[org.roam-capture-templates]]
+key = "C"
+description = "fragment into this note"
+target = { kind = "node" }
+body = "- p. %^{Page}: %?"
+```
+
+`:org-roam-capture C` opens the draft. The note is the one
+`:org-roam-backlinks` would list links to: the innermost headline with an
+`:ID:` around the cursor, or the file's own node above the first headline. The
+fragment files
+
+- into a **file's own node**: at the end of the file;
+- into a **headline node**: after its subtree, as a child of it, levelled the
+  way a `file+headline` capture is.
+
+The note is looked up again by its `:ID:` when you file, so editing it while
+the draft is open does not misplace the text, and unsaved edits are seen. If
+the `:ID:` is gone by then, the text goes to the end of the file you started
+in and a message says so. `${title}` and `${id}` are the note's own; there is
+no title to type and no id to mint. Outside every node, `:org-roam-capture`
+says so and opens nothing.
 
 ### The draft
 
@@ -489,6 +526,7 @@ Everything here works in any buffer unless the entry says otherwise.
 | `<leader>oC` | | `:org-capture-drafts` | reopen a kept capture or note draft |
 | `C-c n i` | `C-c n i` | `:org-roam-insert-node` | pick a note and link it at the cursor — Insert mode; in Visual, the selection becomes the link |
 | | | `:org-roam-create-node <title>` | create and open a note |
+| | | `:org-roam-capture <key>` | capture through a `node` template into the note at point |
 | | | `:org-roam-id-create` | `:ID:` for the headline at point — in an org file |
 | | | `:org-roam-backlinks` | what links to the node at point — in an org file |
 | | | `:org-roam-sync` | force a full re-scan |

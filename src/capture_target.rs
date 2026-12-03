@@ -82,6 +82,40 @@ pub fn after_subtree(entry: Option<&crate::headline::Entry>) -> Insertion {
     }
 }
 
+/// Where an org-roam node sits in a file: the drawer that opens the file (the
+/// file's own node) or the headline whose drawer carries the id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeSpot<'a> {
+    File,
+    Entry(&'a crate::headline::Entry),
+}
+
+/// The node whose `:ID:` is `id`, or `None` when no drawer in the file names it.
+///
+/// Read from the same places `:org-roam-backlinks` reads a node at point from —
+/// the drawer opening the file, and the drawer directly under each headline —
+/// so a node the capture could start in is a node it can file into, and an
+/// `:ID:` line inside a source block or a quoted example is never taken for
+/// one. Ids compare without case, as the index compares them.
+pub fn find_node_in<'a>(
+    lines: &[&str],
+    outline: &'a [crate::headline::Entry],
+    id: &str,
+) -> Option<NodeSpot<'a>> {
+    let line = |n: u32| lines.get(n as usize).map(|s| s.to_string());
+    let names = |first: u32| {
+        crate::roam_backlinks::drawer_id(&line, first)
+            .is_some_and(|found| found.eq_ignore_ascii_case(id))
+    };
+    if names(0) {
+        return Some(NodeSpot::File);
+    }
+    outline
+        .iter()
+        .find(|entry| names(entry.line + 1))
+        .map(NodeSpot::Entry)
+}
+
 /// [`find_in`] as an insertion point.
 #[cfg(test)]
 pub fn resolve_in(lines: &[&str], outline: &[crate::headline::Entry], headline: &str) -> Insertion {
@@ -535,6 +569,53 @@ fn strip_tags(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn node_spot(text: &str, id: &str) -> Option<NodeSpot<'static>> {
+        let lines: Vec<&str> = text.lines().collect();
+        let outline: &'static [crate::headline::Entry] =
+            Box::leak(crate::headline::outline_text(&lines).into_boxed_slice());
+        find_node_in(&lines, outline, id)
+    }
+
+    const NODES: &str = "\
+:PROPERTIES:
+:ID:       FILE-1
+:END:
+#+title: Book
+* Chapter one
+:PROPERTIES:
+:ID:       HEAD-1
+:END:
+** Detail
+* Chapter two
+#+begin_src org
+:PROPERTIES:
+:ID:       QUOTED-1
+:END:
+#+end_src
+";
+
+    #[test]
+    fn the_file_drawer_is_the_file_node() {
+        assert_eq!(node_spot(NODES, "FILE-1"), Some(NodeSpot::File));
+    }
+
+    #[test]
+    fn a_headline_drawer_is_that_headlines_node() {
+        match node_spot(NODES, "head-1") {
+            Some(NodeSpot::Entry(entry)) => {
+                assert_eq!(entry.line, 4, "the headline that carries the id");
+                assert_eq!(entry.end_line, 8, "its subtree, child included");
+            }
+            other => panic!("expected the headline node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_id_in_a_block_or_absent_is_no_node() {
+        assert_eq!(node_spot(NODES, "QUOTED-1"), None);
+        assert_eq!(node_spot(NODES, "GONE"), None);
+    }
 
     /// OT.8's twin: what the TEXT outline answers for a headline that exists
     /// only as an example inside a `#+BEGIN_SRC` block.

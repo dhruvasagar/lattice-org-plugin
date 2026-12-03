@@ -221,7 +221,7 @@ fn headline_level(text: &str) -> Option<u32> {
 ///
 /// Returns `None` when `first` does not open a drawer, so a caller can use it
 /// as "does this headline have an id" without checking twice.
-fn drawer_id(line: &dyn Fn(u32) -> Option<String>, first: u32) -> Option<String> {
+pub(crate) fn drawer_id(line: &dyn Fn(u32) -> Option<String>, first: u32) -> Option<String> {
     if !line(first)?.trim().eq_ignore_ascii_case(":properties:") {
         return None;
     }

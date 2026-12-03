@@ -582,6 +582,8 @@ const ROAM_CREATE_PARSE: u32 = 50;
 const ROAM_ID_CREATE: u32 = 51;
 /// OR.9 — `:org-roam-backlinks`, what points at the note you are in.
 const ROAM_BACKLINKS: u32 = 52;
+/// `:org-roam-capture [key]`: capture through a roam template.
+const ROAM_CAPTURE: u32 = 331;
 /// OR.10 — the journal. Four commands and one date, so four callbacks rather
 /// than one taking a keyword: each is separately bindable, separately
 /// completable and separately documented, which is what makes `<leader>ondy`
@@ -3914,6 +3916,20 @@ impl Guest for Component {
             ROAM_CREATE_AND_INSERT,
         );
         lattice::plugin_host::grammar::register_ex_command(
+            "org-roam-capture",
+            "Capture through the org-roam template keyed by the argument. A \
+             `kind = \"node\"` template files into the node at point.",
+            &lattice::plugin_host::types::ExCommandSpec {
+                latency_class: LatencyClass::Reflex,
+                accepts_bang: false,
+                accepts_range: false,
+                args_schema: Vec::new(),
+                surface_form: SurfaceForm::Keyword,
+            },
+            ROAM_CREATE_PARSE,
+            ROAM_CAPTURE,
+        );
+        lattice::plugin_host::grammar::register_ex_command(
             "org-roam-backlinks",
             "List the notes that link to the org-roam node at point.",
             &clock_ex(),
@@ -4991,6 +5007,13 @@ struct CaptureDestination {
     /// rating, say) are not known at the first capture of the day, and asking
     /// for them in the middle of another capture is the wrong moment.
     seed: Option<String>,
+    /// For a `node` target: the buffer the capture was started in. Filing
+    /// reads it rather than the file on disk while it still holds the node,
+    /// because the write lands on that buffer's text — unsaved edits included
+    /// — and a position computed from the disk would be off by every unsaved
+    /// line above the node.
+    #[serde(default)]
+    node_buffer: Option<u32>,
 }
 
 impl CaptureDestination {
@@ -5041,6 +5064,7 @@ impl CaptureDestination {
             entry_type: template.entry_type,
             placement: template.placement.clone(),
             seed,
+            node_buffer: None,
         })
     }
 
@@ -5062,6 +5086,7 @@ impl CaptureDestination {
             entry_type: template.entry_type,
             placement: template.placement.clone(),
             seed: seed.map(expand_seed),
+            node_buffer: None,
         }
     }
 }
@@ -5096,6 +5121,14 @@ enum QuestionFlowKind {
         title: String,
         key: String,
         id: String,
+    },
+    /// `:org-roam-capture` is filing into the existing node `id` in `file`,
+    /// and its template asks questions.
+    RoamNode {
+        key: String,
+        id: String,
+        file: String,
+        buffer: u32,
     },
 }
 
@@ -5244,6 +5277,15 @@ fn capture_question_submit(ctx: &ActionContext) -> Vec<Effect> {
                 Ok(draft) => draft.open(),
             }
         }
+        QuestionFlowKind::RoamNode {
+            key,
+            id,
+            file,
+            buffer,
+        } => match roam_node_draft(&key, &id, &file, buffer, &answers) {
+            Err(effect) => effect,
+            Ok(draft) => draft.open(),
+        },
     }
 }
 
@@ -6686,6 +6728,26 @@ fn captured_title(text: &str) -> String {
 /// needed, and passing the text in eagerly would have made every ordinary
 /// append capture read the file first.
 fn capture_effects(dest: &CaptureDestination, text: String) -> Vec<Effect> {
+    // A node capture reads the buffer it was started in when that buffer still
+    // holds the node: the write lands on the buffer, so its text is the one
+    // positions must be computed against. Its outline is the text outline —
+    // `parse-file` would parse the disk copy, not this text.
+    let open_node = match (&dest.target, dest.node_buffer) {
+        (capture_templates::Target::Node { id, .. }, Some(buffer)) => {
+            lattice::plugin_host::host_services::buffer_text(buffer)
+                .filter(|text| text.contains(id.as_str()))
+        }
+        _ => None,
+    };
+    if let Some(open) = open_node {
+        return capture_effects_via(
+            dest,
+            text,
+            datetree::today_from_host,
+            |_| Some(open.clone()),
+            |_, lines| headline::outline_text(lines),
+        );
+    }
     capture_effects_via(
         dest,
         text,
@@ -6754,6 +6816,7 @@ fn capture_effects_via(
             tree_type: *tree_type,
             sub_olp: sub_olp.clone(),
         }),
+        capture_templates::Target::Node { id, .. } => Some(CaptureSeek::Node(id.clone())),
     };
     let Some(seek) = seek else {
         // Appended at the end, so the entry starts at the file's current line
@@ -6821,6 +6884,35 @@ fn capture_effects_via(
     // otherwise claim the capture, find nothing, and append the row at
     // end-of-file with a warn. That is what it did: the CT.7 code inside this
     // branch was unreachable for the exact case it was written for.
+
+    // A node is looked up by its id now, at filing time, not where it was
+    // when the capture started: the user may have edited the file meanwhile,
+    // and a remembered line would land the text in whatever is there now.
+    if let CaptureSeek::Node(id) = &seek {
+        return match capture_target::find_node_in(&lines, &outline, id) {
+            // The file's own node is the whole file: its end is the node's end.
+            Some(capture_target::NodeSpot::File) => vec![write_at(path, FileAnchor::End, text)],
+            // A headline node: after its subtree, as a child, as an entry under
+            // a `file+headline` target lands.
+            Some(capture_target::NodeSpot::Entry(entry)) => {
+                let text = capture_target::relevel(&text, entry.level);
+                vec![write_at(path, FileAnchor::Line(entry.end_line + 1), text)]
+            }
+            // The node left the file while the draft was open. Keep the text in
+            // the file it was started in and say so: misfiled is recoverable,
+            // lost is not.
+            None => vec![
+                write_at(path.clone(), FileAnchor::End, text),
+                Effect::Echo(EchoPayload {
+                    level: EchoLevel::Warn,
+                    text: format!(
+                        "org-roam: no {} in {path} now; appended at the end",
+                        seek.describe()
+                    ),
+                }),
+            ],
+        };
+    }
 
     if let CaptureSeek::Datetree {
         olp,
@@ -6954,7 +7046,7 @@ fn capture_effects_via(
             // naming a section inside the day node. Until then a `table-line`
             // on a datetree has no table to find, and falls through to the
             // keep-the-row-and-warn path below.
-            CaptureSeek::Datetree { .. } => None,
+            CaptureSeek::Datetree { .. } | CaptureSeek::Node(_) => None,
         };
         let Some(entry) = found else {
             // The target is missing, so there is nowhere to put a row. Append
@@ -6993,8 +7085,9 @@ fn capture_effects_via(
     let found = match &seek {
         CaptureSeek::Headline(headline) => capture_target::find_in(&lines, &outline, headline),
         CaptureSeek::Olp(olp) => capture_target::find_olp_in(&lines, &outline, olp),
-        // Handled above; a datetree never reaches the entry/table paths.
-        CaptureSeek::Datetree { .. } => None,
+        // Handled above; a datetree or a node never reaches the entry/table
+        // paths.
+        CaptureSeek::Datetree { .. } | CaptureSeek::Node(_) => None,
     };
     // CT.5: an `entry` becomes a CHILD of the headline it files under, which
     // means its own headings shift to fit. Only when a target was actually
@@ -7146,6 +7239,8 @@ enum CaptureSeek {
         /// live. Empty means the date node itself.
         sub_olp: Vec<String>,
     },
+    /// The org-roam node carrying this `:ID:`.
+    Node(String),
 }
 
 impl CaptureSeek {
@@ -7168,6 +7263,7 @@ impl CaptureSeek {
             CaptureSeek::Datetree { olp, .. } => {
                 format!("date tree under `{}`", olp.join("/"))
             }
+            CaptureSeek::Node(id) => format!("node `{id}`"),
         }
     }
 }
@@ -10531,6 +10627,7 @@ impl GrammarCallbacks for Component {
             // ex-command is the only place that can answer "which node am I
             // in", and the id crosses as the argument it resolved.
             ROAM_BACKLINKS => Ok(backlinks_at_point(&ctx, doc)),
+            ROAM_CAPTURE => Ok(roam_capture(&ctx, doc)),
             ROAM_CREATE_NODE => {
                 let title = match &ctx.args {
                     Args::String(t) if !t.trim().is_empty() => t.trim().to_string(),
@@ -12114,10 +12211,32 @@ struct RoamDraft {
     entered: String,
     /// Whether the body still holds `%^{…}` the user has not been asked.
     asks_questions: bool,
+    /// Files into the existing node `id` rather than creating one.
+    into_node: bool,
 }
 
 impl RoamDraft {
     fn open(self) -> Vec<Effect> {
+        if self.into_node {
+            // No caller waits on an existing node, and nothing to show once it
+            // is filed: the capture was started from inside the node, which is
+            // where the user is returned to.
+            return open_capture_buffer(
+                DraftSpec {
+                    prefix: "org-roam-capture",
+                    label: format!("roam: into {}", self.title),
+                    key: self.key,
+                    title: self.title,
+                    caller: None,
+                    open_on_commit: None,
+                },
+                self.dest,
+                &self.body,
+                &self.answers,
+                &self.entered,
+                "",
+            );
+        }
         // CD.6 / CD.7: a create started from a buffer that wants it back left
         // its caller under this id. Any other create finds nothing, has no
         // caller, and shows the note once it is filed (org-roam's
@@ -12269,7 +12388,122 @@ fn roam_draft(
         body,
         answers: answers.to_vec(),
         entered: entered.to_string(),
+        into_node: false,
     })
+}
+
+/// `:org-roam-capture <key>` — capture through one roam template.
+///
+/// A `kind = "node"` template files into the node at point: the innermost
+/// entry with an `:ID:`, or the file's own node, resolved as
+/// `:org-roam-backlinks` resolves it. The id and the file are carried to the
+/// draft, and the write finds the id again when it files.
+fn roam_capture(ctx: &ExCommandContext, doc: &Document) -> Vec<Effect> {
+    let key = match &ctx.args {
+        Args::String(k) if !k.trim().is_empty() => k.trim().to_string(),
+        _ => return roam_warn("org-roam: which template? `:org-roam-capture <key>`"),
+    };
+    let set = match roam_templates::read() {
+        Ok(set) => set,
+        Err(e) => return roam_warn(&e.message_for(capture_templates::TemplateList::Roam)),
+    };
+    let Some(template) = set.by_key(&key) else {
+        return roam_warn(&format!("org-roam: no template `{key}`"));
+    };
+    if !template.target.is_node() {
+        return roam_warn(&format!(
+            "org-roam: `{key}` makes a new note; start it from `:org-roam-find-node`"
+        ));
+    }
+    let read = |n: u32| doc.line(n);
+    let Some(id) = roam_backlinks::node_id_at(&read, doc.line_count(), ctx.cursor.line) else {
+        return roam_warn("org-roam: not inside a node — no `:ID:` on this entry or its file");
+    };
+    let Some(file) = doc.path() else {
+        return roam_warn("org-roam: this buffer has no file to capture into");
+    };
+    let buffer = ctx.buffer_id;
+    match roam_node_draft(&key, &id, &file, buffer, &[]) {
+        Err(effect) => effect,
+        Ok(draft) if draft.asks_questions => {
+            let questions = capture_flow::questions(&draft.body);
+            start_question_flow(
+                QuestionFlowKind::RoamNode {
+                    key,
+                    id,
+                    file,
+                    buffer,
+                },
+                questions,
+                None,
+            )
+        }
+        Ok(draft) => draft.open(),
+    }
+}
+
+/// A capture into the existing node `id` in `file`, resolved far enough to open.
+///
+/// `${title}` and `${id}` are the node's own. The title comes from the index —
+/// one exact-key read — and falls back to the file's name when the index has
+/// not caught up with a node made moments ago.
+fn roam_node_draft(
+    key: &str,
+    id: &str,
+    file: &str,
+    buffer: u32,
+    answers: &[String],
+) -> Result<RoamDraft, Vec<Effect>> {
+    let set = match roam_templates::read() {
+        Ok(set) => set,
+        Err(e) => {
+            return Err(roam_warn(
+                &e.message_for(capture_templates::TemplateList::Roam),
+            ))
+        }
+    };
+    let Some(template) = set.by_key(key) else {
+        return Err(roam_warn(&format!("org-roam: no template `{key}`")));
+    };
+    let title = roam_index::node(id)
+        .map(|node| node.title)
+        .unwrap_or_else(|| file_stem_of(file));
+    let slug = roam_find::slug(&title);
+    let node = roam_capture::Node {
+        title: &title,
+        slug: &slug,
+        id,
+        origin: "",
+    };
+    let body = match roam_templates::resolve_body(template, &node, |path| {
+        host_services::read_file(path).map_err(|_| ())
+    }) {
+        Ok(body) => body,
+        Err(message) => return Err(roam_warn(&format!("org-roam: {message}"))),
+    };
+    let mut dest = CaptureDestination::roam(template, file.to_string(), None);
+    dest.target = dest.target.into_node(file.to_string(), id.to_string());
+    dest.node_buffer = Some(buffer);
+    Ok(RoamDraft {
+        asks_questions: answers.is_empty() && !capture_flow::questions(&body).is_empty(),
+        key: key.to_string(),
+        id: id.to_string(),
+        title,
+        dest,
+        body,
+        answers: answers.to_vec(),
+        entered: String::new(),
+        into_node: true,
+    })
+}
+
+/// `/notes/20260802-book.org` → `20260802-book`.
+fn file_stem_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path)
+        .to_string()
 }
 
 fn roam_warn(text: &str) -> Vec<Effect> {
@@ -13293,6 +13527,7 @@ mod capture_effects_tests {
             entry_type: capture_templates::EntryType::Entry,
             placement: capture_target::TablePlacement::End,
             seed: None,
+            node_buffer: None,
         };
         let owned = on_disk.to_string();
         capture_effects_via(
@@ -13443,6 +13678,7 @@ mod capture_effects_tests {
             entry_type,
             placement,
             seed: None,
+            node_buffer: None,
         };
         let owned = on_disk.to_string();
         capture_effects_via(
@@ -13614,6 +13850,7 @@ mod capture_effects_tests {
             entry_type,
             placement: capture_target::TablePlacement::End,
             seed: seed.map(str::to_string),
+            node_buffer: None,
         };
         let owned = on_disk.to_string();
         capture_effects_via(

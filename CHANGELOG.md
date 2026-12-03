@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+- **Capture into the note you are in.** A roam template with
+  `target = { kind = "node" }` files into the node at point — after a
+  headline node's subtree, or at the end of a file node — through
+  `:org-roam-capture <key>`. The node is found again by its `:ID:` when
+  the draft is filed, so editing the note meanwhile does not misplace
+  the text.
+
 ### Changed
 - **Babel's keys no longer wait for the plan.** `C-c C-c` in a source
   block, `C-c C-v b`, `C-c C-v s` and the confirm's `y` hand the work to

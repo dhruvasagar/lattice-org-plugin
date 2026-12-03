@@ -330,6 +330,14 @@ async fn index_corpus_with_editor(base: &Path, corpus: &Path) -> Option<(Index, 
     if let Some(buffers) = editor.services.get::<lattice_mode::BufferStoreHandle>() {
         host.set_buffer_store((*buffers).clone());
     }
+    // `install` wires this as well: `buffer-text` reads back only a buffer one
+    // of the plugin's own modes is on, and unwired every read is `none`.
+    if let Some(query) = editor
+        .services
+        .get::<lattice_mode::ActiveModesQueryHandle>()
+    {
+        host.set_active_modes_query((*query).clone());
+    }
     // `install` wires this too. The `ui` seam needs it, for the scan's progress
     // segment and for the line it writes to `*messages*` when it finishes.
     host.set_modeline(editor.modeline.clone(), editor.event_bus.clone());
@@ -2919,6 +2927,18 @@ async fn finalize_roam_capture(editor: &mut Editor) {
     dispatch_capture_action(editor, "org-capture-finalize").await;
 }
 
+/// The messages filing a draft echoed, the draft filed.
+async fn finalize_roam_capture_echoes(editor: &mut Editor) -> Vec<String> {
+    dispatch_capture_action(editor, "org-capture-finalize")
+        .await
+        .into_iter()
+        .filter_map(|e| match e {
+            lattice_grammar::Effect::Echo { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `C-c C-k` in the roam draft: throw it away.
 async fn abort_roam_capture(editor: &mut Editor) {
     dispatch_capture_action(editor, "org-capture-abort").await;
@@ -2928,7 +2948,7 @@ async fn abort_roam_capture(editor: &mut Editor) {
 /// why these dispatch `org-capture-*` on a roam draft rather than a roam-
 /// specific peer. A second pair would be the duplication the minor exists to
 /// prevent.
-async fn dispatch_capture_action(editor: &mut Editor, name: &str) {
+async fn dispatch_capture_action(editor: &mut Editor, name: &str) -> Vec<lattice_grammar::Effect> {
     let id = editor
         .registry
         .load()
@@ -2936,6 +2956,11 @@ async fn dispatch_capture_action(editor: &mut Editor, name: &str) {
         .unwrap_or_else(|| panic!("`{name}` is registered"));
     let mut out = lattice_host::dispatch::DispatchOutcome::default();
     editor.dispatch_invocation(lattice_grammar::CommandInvocation::of(id), &mut out);
+    // A dispatch has already applied its `WriteToFile`s inline, and `effects`
+    // is the record of them; applying them again files the capture twice.
+    let recorded = out.effects.clone();
+    out.effects
+        .retain(|e| !matches!(e, lattice_grammar::Effect::WriteToFile { .. }));
     apply_accept_effects(editor, out);
     // Unconditional drain — no condition to wait FOR, so a wider budget
     // would only cost wall clock. Deliberately unscaled.
@@ -2943,6 +2968,7 @@ async fn dispatch_capture_action(editor: &mut Editor, name: &str) {
         editor.run_tick_pending();
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    recorded
 }
 
 /// Configure `templates`, then drive the create flow for `title` as far as the
@@ -4374,4 +4400,208 @@ async fn the_assistant_finds_and_reads_roam_notes() {
         .await
         .unwrap_err();
     assert!(phantom.contains("no entry has the ID"), "{phantom}");
+}
+
+/// Run a `:` line and apply what it produced, as the renderer would.
+fn ex_line(editor: &mut Editor, line: &str) {
+    let mut out = lattice_host::dispatch::DispatchOutcome::default();
+    editor.execute_ex_line(line, &mut out);
+    apply_accept_effects(editor, out);
+    editor.run_tick_pending();
+}
+
+/// The open buffer on `path`: its id and its text as the editor has it.
+fn open_buffer(editor: &Editor, path: &Path) -> Option<(lattice_core::BufferId, String)> {
+    editor
+        .buffers
+        .document_ids_sorted()
+        .into_iter()
+        .find_map(|id| {
+            let open = editor.buffers.document_path(id)?;
+            if open.as_path() != path {
+                return None;
+            }
+            let handle = editor.buffers.document_handle(id)?;
+            Some((id, lattice_runtime::Document::text(handle.as_ref())))
+        })
+}
+
+/// A book's index note: a file node with a headline node inside it.
+const BOOK: &str = "\
+:PROPERTIES:
+:ID:       BOOK-1
+:END:
+#+title: The Book
+* Chapter one
+:PROPERTIES:
+:ID:       CHAP-1
+:END:
+notes
+* Other
+";
+
+/// Configure `templates`, open `BOOK` with the cursor on `line`, and capture
+/// through `key`. Returns the book's path and the editor, the draft open.
+async fn capture_into_book(
+    base: &Path,
+    templates: &str,
+    line: u32,
+    key: &str,
+) -> Option<(std::path::PathBuf, Editor)> {
+    let corpus = base.join("roam");
+    write_corpus(&corpus);
+    let book = corpus.join("book.org");
+    std::fs::write(&book, BOOK).unwrap();
+    let (_index, mut editor) = index_corpus_with_editor(base, &corpus).await?;
+    editor.handle_effect(lattice_grammar::Effect::SetOption {
+        spec: format!("org.roam-capture-templates={templates}"),
+    });
+    open_at(&mut editor, &book, line).await;
+    ex_line(&mut editor, &format!("org-roam-capture {key}"));
+    Some((book, editor))
+}
+
+/// A `kind = "node"` template files into the headline node at point — after
+/// its subtree, not at the end of the file — and finds the node again by its
+/// `:ID:` when it files: a heading typed above the node while the draft was
+/// open does not misplace the fragment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_capture_files_into_the_headline_node_at_point() {
+    let base = tempfile::tempdir().unwrap();
+    let templates = concat!(
+        "[[template]]\n",
+        "key = \"C\"\n",
+        "description = \"fragment\"\n",
+        "target = { kind = \"node\" }\n",
+        "body = \"- a fragment %?\"\n",
+    );
+    let Some((book, mut editor)) = capture_into_book(base.path(), templates, 8, "C").await else {
+        eprintln!("SKIP: org component not built");
+        return;
+    };
+    let draft = settle_roam_draft(&mut editor)
+        .await
+        .expect("the draft opened");
+    assert!(draft.contains("- a fragment"), "{draft:?}");
+
+    // An unsaved edit above the node, while the draft is open.
+    let (book_buffer, _) = open_buffer(&editor, &book).expect("the book is open");
+    let _ = editor.dispatch(lattice_host::action::Action::ApplyEdit {
+        target: book_buffer,
+        edits: vec![lattice_protocol::Edit {
+            range: lattice_protocol::Range {
+                start: lattice_protocol::Position { line: 4, byte: 0 },
+                end: lattice_protocol::Position { line: 4, byte: 0 },
+            },
+            kind: lattice_protocol::EditKind::Replace {
+                text: "* Preface\nadded while the draft was open\n".to_string(),
+            },
+        }],
+        cursor: None,
+    });
+    // As a keystroke would: the plugin reads which buffers its modes are on
+    // from the published state.
+    editor.publish_render_state();
+
+    finalize_roam_capture(&mut editor).await;
+    let (_, text) = open_buffer(&editor, &book).expect("the book is still open");
+    assert_eq!(
+        text,
+        "\
+:PROPERTIES:
+:ID:       BOOK-1
+:END:
+#+title: The Book
+* Preface
+added while the draft was open
+* Chapter one
+:PROPERTIES:
+:ID:       CHAP-1
+:END:
+notes
+- a fragment 
+* Other
+",
+        "filed at the end of the chapter, below the edit"
+    );
+}
+
+/// Outside every headline node, the node at point is the file's own: the
+/// capture lands at the end of the file, and a `%^{…}` question is asked
+/// first, as for any roam template.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_capture_in_the_file_node_asks_then_appends() {
+    let base = tempfile::tempdir().unwrap();
+    let templates = concat!(
+        "[[template]]\n",
+        "key = \"C\"\n",
+        "description = \"fragment\"\n",
+        "target = { kind = \"node\" }\n",
+        "body = \"- p. %^{Page}: %?\"\n",
+    );
+    let Some((book, mut editor)) = capture_into_book(base.path(), templates, 3, "C").await else {
+        eprintln!("SKIP: org component not built");
+        return;
+    };
+    for _ in 0..settle_budget(40) {
+        editor.run_tick_pending();
+        if editor.pending_prompt_submit_action.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    submit_roam_question(&mut editor, "42").await;
+    let draft = settle_roam_draft(&mut editor)
+        .await
+        .expect("the draft opened");
+    assert!(draft.contains("- p. 42:"), "{draft:?}");
+
+    let echoed = finalize_roam_capture_echoes(&mut editor).await;
+    let (_, text) = open_buffer(&editor, &book).expect("the book is open");
+    assert_eq!(
+        text,
+        format!("{BOOK}- p. 42: \n"),
+        "appended to the file node"
+    );
+    // A lost node appends too, but says so: found, it is silent.
+    assert!(
+        !echoed.iter().any(|m| m.contains("appended at the end")),
+        "{echoed:?}"
+    );
+}
+
+/// Outside any node there is nothing to file into, and a template that makes
+/// a new note is not this command's: each says so and opens no draft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_capture_needs_a_node_and_a_node_template() {
+    let base = tempfile::tempdir().unwrap();
+    let corpus = base.path().join("roam");
+    write_corpus(&corpus);
+    let loose = corpus.join("loose.org");
+    std::fs::write(&loose, "#+title: No id here\n* Heading\n").unwrap();
+    let Some((_index, mut editor)) = index_corpus_with_editor(base.path(), &corpus).await else {
+        eprintln!("SKIP: org component not built");
+        return;
+    };
+    editor.handle_effect(lattice_grammar::Effect::SetOption {
+        spec: concat!(
+            "org.roam-capture-templates=[[template]]\n",
+            "key = \"C\"\n",
+            "target = { kind = \"node\" }\n",
+            "body = \"- x\"\n",
+            "[[template]]\n",
+            "key = \"n\"\n",
+            "target = { kind = \"file\", file = \"${slug}.org\" }\n",
+            "body = \"#+title: ${title}\"\n",
+        )
+        .to_string(),
+    });
+    open_at(&mut editor, &loose, 1).await;
+    ex_line(&mut editor, "org-roam-capture C");
+    let said = last_message(&editor);
+    assert!(said.contains("not inside a node"), "{said:?}");
+    ex_line(&mut editor, "org-roam-capture n");
+    let said = last_message(&editor);
+    assert!(said.contains("makes a new note"), "{said:?}");
+    assert!(roam_drafts_open(&editor).is_empty(), "no draft opened");
 }

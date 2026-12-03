@@ -445,7 +445,7 @@ target = { kind = "node" }
 body = "- p. %^{Page}: %?"
 ```
 
-`:org-roam-capture C` opens the draft. The note is the one
+`:org-roam-capture C`, or `C` in its menu, opens the draft. The note is the one
 `:org-roam-backlinks` would list links to: the innermost headline with an
 `:ID:` around the cursor, or the file's own node above the first headline. The
 fragment files
@@ -460,6 +460,20 @@ the `:ID:` is gone by then, the text goes to the end of the file you started
 in and a message says so. `${title}` and `${id}` are the note's own; there is
 no title to type and no id to mint. Outside every node, `:org-roam-capture`
 says so and opens nothing.
+
+### Capturing from a template
+
+`C-c n c` (`<leader>onc`, `:org-roam-capture`) opens the template menu before
+asking anything — the kind of note first, then its name. A `node` row is
+marked *into this note* and files where the cursor is, as above. Any other row
+asks for the title and continues as creating a note from the find picker does:
+its questions, then its draft. `:org-roam-capture <key>` skips the menu, which
+is what a binding or an `init.rs` command uses.
+
+`:org-roam-find-node` stays the way in by name: it creates only what is not
+there, and its template menu leaves out `node` templates, because it is making
+a note rather than adding to one. With no templates configured,
+`:org-roam-capture` asks the title and writes the built-in note.
 
 ### The draft
 
@@ -526,9 +540,9 @@ Everything here works in any buffer unless the entry says otherwise.
 | `<leader>oC` | | `:org-capture-drafts` | reopen a kept capture or note draft |
 | `C-c n i` | `C-c n i` | `:org-roam-insert-node` | pick a note and link it at the cursor — Insert mode; in Visual, the selection becomes the link |
 | | | `:org-roam-create-node <title>` | create and open a note |
-| | | `:org-roam-capture <key>` | capture through a `node` template into the note at point |
+| `<leader>onc` | `C-c nc` | `:org-roam-capture [key]` | the template menu, or the template `key` — see [Capturing from a template](#capturing-from-a-template) |
 | | | `:org-roam-id-create` | `:ID:` for the headline at point — in an org file |
-| | | `:org-roam-backlinks` | what links to the node at point — in an org file |
+| `<leader>onb` | `C-c nb` | `:org-roam-backlinks` | what links to the node at point — in an org file |
 | | | `:org-roam-sync` | force a full re-scan |
 | `<CR>` | | | follow an `[[id:…]]` link — in an org file |
 

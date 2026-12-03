@@ -9,6 +9,11 @@
   `:org-roam-capture <key>`. The node is found again by its `:ID:` when
   the draft is filed, so editing the note meanwhile does not misplace
   the text.
+- **`C-c n c` (`<leader>onc`): the roam template menu.** `:org-roam-capture`
+  without a key asks which template first; a new-note template then asks
+  the title, and a `node` template files into the note at point. `C-c n b`
+  (`<leader>onb`) lists the backlinks of the node at point. The find
+  picker's create menu no longer offers `node` templates.
 
 ### Changed
 - **Babel's keys no longer wait for the plan.** `C-c C-c` in a source

@@ -2459,6 +2459,8 @@ async fn the_emacs_prefix_reaches_the_same_roam_commands() {
         ("<C-c>ndy", "<leader>ondy"),
         ("<C-c>ndt", "<leader>ondt"),
         ("<C-c>ndD", "<leader>ondD"),
+        ("<C-c>nc", "<leader>onc"),
+        ("<C-c>nb", "<leader>onb"),
         ("<C-c>a", "<leader>oa"),
         ("<C-c>c", "<leader>oc"),
     ] {
@@ -4570,10 +4572,10 @@ async fn a_node_capture_in_the_file_node_asks_then_appends() {
     );
 }
 
-/// Outside any node there is nothing to file into, and a template that makes
-/// a new note is not this command's: each says so and opens no draft.
+/// Outside any node a node template has nothing to file into: it says so and
+/// opens no draft. A template that makes a new note does not need one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_capture_needs_a_node_and_a_node_template() {
+async fn a_node_template_needs_a_node_and_a_new_note_template_does_not() {
     let base = tempfile::tempdir().unwrap();
     let corpus = base.path().join("roam");
     write_corpus(&corpus);
@@ -4600,8 +4602,209 @@ async fn a_node_capture_needs_a_node_and_a_node_template() {
     ex_line(&mut editor, "org-roam-capture C");
     let said = last_message(&editor);
     assert!(said.contains("not inside a node"), "{said:?}");
-    ex_line(&mut editor, "org-roam-capture n");
-    let said = last_message(&editor);
-    assert!(said.contains("makes a new note"), "{said:?}");
     assert!(roam_drafts_open(&editor).is_empty(), "no draft opened");
+    // A template that makes a new note needs no node: it asks for the title.
+    ex_line(&mut editor, "org-roam-capture n");
+    assert_eq!(
+        editor.pending_prompt_submit_action.as_deref(),
+        Some("org-roam-capture-title-submit")
+    );
+}
+
+/// A node template and a new-note template, for the menu tests.
+const MENU_TEMPLATES: &str = concat!(
+    "[[template]]\n",
+    "key = \"C\"\n",
+    "description = \"fragment\"\n",
+    "target = { kind = \"node\" }\n",
+    "body = \"- a fragment %?\"\n",
+    "[[template]]\n",
+    "key = \"n\"\n",
+    "description = \"plain note\"\n",
+    "target = { kind = \"file\", file = \"${slug}.org\" }\n",
+    "body = \"#+title: ${title}\\n\\n%?\"\n",
+);
+
+/// The open menu's rows as `key label (description)`, once it has opened.
+async fn settle_menu_rows(editor: &mut Editor) -> (String, Vec<String>) {
+    for _ in 0..settle_budget(80) {
+        editor.run_tick_pending();
+        if editor
+            .picker
+            .as_ref()
+            .and_then(|p| p.transient.as_ref())
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let picker = editor.picker.as_ref();
+    let spec = picker
+        .and_then(|p| p.transient.as_ref())
+        .unwrap_or_else(|| panic!("a menu opened (last message: {:?})", last_message(editor)));
+    let rows = spec
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .map(|i| format!("{} {} ({})", i.key.join(""), i.label, i.description))
+        .collect();
+    (spec.title.clone(), rows)
+}
+
+/// Choose `key` in the open menu, as a keypress would.
+fn trigger(editor: &mut Editor, key: &str) {
+    let mut out = lattice_host::dispatch::DispatchOutcome::default();
+    editor.do_transient_trigger(key.to_string(), &mut out);
+    apply_accept_effects(editor, out);
+    editor.run_tick_pending();
+}
+
+/// Wait for a prompt to open, and return its submit action.
+async fn settle_prompt(editor: &mut Editor) -> Option<String> {
+    for _ in 0..settle_budget(40) {
+        editor.run_tick_pending();
+        if editor.pending_prompt_submit_action.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    editor.pending_prompt_submit_action.clone()
+}
+
+/// `C-c n c` opens the template menu before asking anything. A node row files
+/// into the node the cursor is in — the menu does not move the cursor's
+/// buffer — and says so beside its label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_capture_chord_opens_the_menu_and_a_node_row_files_here() {
+    let base = tempfile::tempdir().unwrap();
+    let corpus = base.path().join("roam");
+    write_corpus(&corpus);
+    let book = corpus.join("book.org");
+    std::fs::write(&book, BOOK).unwrap();
+    let Some((_index, mut editor)) = index_corpus_with_editor(base.path(), &corpus).await else {
+        eprintln!("SKIP: org component not built");
+        return;
+    };
+    editor.handle_effect(lattice_grammar::Effect::SetOption {
+        spec: format!("org.roam-capture-templates={MENU_TEMPLATES}"),
+    });
+    open_at(&mut editor, &book, 8).await;
+    editor.publish_render_state();
+    press_chord(&mut editor, "<C-c>nc").await;
+
+    let (title, rows) = settle_menu_rows(&mut editor).await;
+    assert_eq!(title, "Roam capture");
+    assert_eq!(
+        rows,
+        vec![
+            "C fragment (into this note)",
+            "n plain note ()",
+            "q quit ()"
+        ]
+    );
+
+    trigger(&mut editor, "C");
+    let draft = settle_roam_draft(&mut editor)
+        .await
+        .expect("the draft opened");
+    assert!(draft.contains("- a fragment"), "{draft:?}");
+    finalize_roam_capture(&mut editor).await;
+    let (_, text) = open_buffer(&editor, &book).expect("the book is open");
+    assert!(
+        text.contains("notes\n- a fragment \n* Other"),
+        "filed under the chapter: {text:?}"
+    );
+}
+
+/// A new-note row asks the title next, labelled with the template, and then
+/// goes on as a create from the find picker would: the template's draft, with
+/// the title in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_note_row_asks_the_title_then_drafts_the_note() {
+    let base = tempfile::tempdir().unwrap();
+    let corpus = base.path().join("roam");
+    write_corpus(&corpus);
+    let Some((_index, mut editor)) = index_corpus_with_editor(base.path(), &corpus).await else {
+        eprintln!("SKIP: org component not built");
+        return;
+    };
+    editor.handle_effect(lattice_grammar::Effect::SetOption {
+        spec: format!("org.roam-capture-templates={MENU_TEMPLATES}"),
+    });
+    ex_line(&mut editor, "org-roam-capture");
+    let _ = settle_menu_rows(&mut editor).await;
+    trigger(&mut editor, "n");
+
+    assert_eq!(
+        settle_prompt(&mut editor).await.as_deref(),
+        Some("org-roam-capture-title-submit"),
+        "a title is asked (last message: {:?})",
+        last_message(&editor)
+    );
+    submit_roam_question(&mut editor, "Fresh Idea").await;
+    let draft = settle_roam_draft(&mut editor)
+        .await
+        .expect("the draft opened");
+    assert!(draft.contains("#+title: Fresh Idea"), "{draft:?}");
+}
+
+/// With no templates configured there is no menu to show: the title is asked
+/// straight away and the built-in note is made, as `:org-roam-create-node`
+/// makes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_templates_capture_asks_the_title_and_makes_the_stub() {
+    let base = tempfile::tempdir().unwrap();
+    let corpus = base.path().join("roam");
+    write_corpus(&corpus);
+    let Some((_index, mut editor)) = index_corpus_with_editor(base.path(), &corpus).await else {
+        eprintln!("SKIP: org component not built");
+        return;
+    };
+    ex_line(&mut editor, "org-roam-capture");
+    assert!(editor.picker.is_none(), "no menu without templates");
+    assert_eq!(
+        settle_prompt(&mut editor).await.as_deref(),
+        Some("org-roam-capture-title-submit"),
+        "{:?}",
+        last_message(&editor)
+    );
+    submit_roam_question(&mut editor, "Fresh Idea").await;
+    let made = editor
+        .buffers
+        .document_ids_sorted()
+        .into_iter()
+        .find_map(|id| {
+            let path = editor.buffers.document_path(id)?;
+            let handle = editor.buffers.document_handle(id)?;
+            path.to_string_lossy()
+                .contains("fresh_idea")
+                .then(|| lattice_runtime::Document::text(handle.as_ref()))
+        });
+    let made = made.expect("the note's buffer is open");
+    assert!(made.contains("#+title: Fresh Idea"), "{made:?}");
+    assert!(made.contains(":ID:"), "{made:?}");
+}
+
+/// The find picker's create row makes a new note, so its menu leaves out a
+/// template that files into an existing one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_create_rows_menu_leaves_out_node_templates() {
+    let base = tempfile::tempdir().unwrap();
+    let corpus = base.path().join("roam");
+    write_corpus(&corpus);
+    let Some((index, mut editor)) = index_corpus_with_editor(base.path(), &corpus).await else {
+        eprintln!("SKIP: org component not built");
+        return;
+    };
+    assert!(settle(|| index.nodes().len() >= 4).await);
+    editor.handle_effect(lattice_grammar::Effect::SetOption {
+        spec: format!("org.roam-capture-templates={MENU_TEMPLATES}"),
+    });
+    let _ = open_find_node(&mut editor).await;
+    let _ = query_picker(&mut editor, "Brand New");
+    let out = editor.do_picker_accept();
+    apply_accept_effects(&mut editor, out);
+    let (_, rows) = settle_menu_rows(&mut editor).await;
+    assert_eq!(rows, vec!["n plain note ()", "q quit ()"]);
 }

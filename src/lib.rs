@@ -470,6 +470,11 @@ const ORG_TRANSIENT_TODO: &str = "todo";
 /// node and each row has to hand that title on to the create action.
 const ORG_TRANSIENT_ROAM: &str = "roam";
 
+/// `:org-roam-capture`'s template menu: every roam template, chosen before
+/// anything is asked. Unlike [`ORG_TRANSIENT_ROAM`] there is no node yet, so it
+/// travels alone.
+const ORG_TRANSIENT_ROAM_CAPTURE: &str = "roam-capture";
+
 /// OA.12 — the agenda dispatcher's discriminator, alongside `todo`. Same
 /// mechanism: one `transient-source::id()` per guest, so org's menus branch on
 /// what the open was FOR rather than registering a source each.
@@ -584,6 +589,8 @@ const ROAM_ID_CREATE: u32 = 51;
 const ROAM_BACKLINKS: u32 = 52;
 /// `:org-roam-capture [key]`: capture through a roam template.
 const ROAM_CAPTURE: u32 = 331;
+/// The title prompt a new-note template asks from `:org-roam-capture`.
+const ROAM_CAPTURE_TITLE_SUBMIT: u32 = 332;
 /// OR.10 — the journal. Four commands and one date, so four callbacks rather
 /// than one taking a keyword: each is separately bindable, separately
 /// completable and separately documented, which is what makes `<leader>ondy`
@@ -2924,6 +2931,11 @@ impl Guest for Component {
                 bind("<leader>ondy", "org-roam-dailies-yesterday"),
                 bind("<leader>ondt", "org-roam-dailies-tomorrow"),
                 bind("<leader>ondD", "org-roam-dailies-goto-date"),
+                // Capture and backlinks, under emacs org-roam's letters. Both
+                // universal: the template menu is reached from anywhere, and
+                // each command says so itself when there is no node at point.
+                bind("<leader>onc", "org-roam-capture"),
+                bind("<leader>onb", "org-roam-backlinks"),
                 // The SAME commands under `<C-c>n…`, emacs org-roam's own
                 // prefix, letter for letter.
                 //
@@ -2981,6 +2993,8 @@ impl Guest for Component {
                 bind("<C-c>ndy", "org-roam-dailies-yesterday"),
                 bind("<C-c>ndt", "org-roam-dailies-tomorrow"),
                 bind("<C-c>ndD", "org-roam-dailies-goto-date"),
+                bind("<C-c>nc", "org-roam-capture"),
+                bind("<C-c>nb", "org-roam-backlinks"),
                 // And emacs org's own two global entry points, for the same
                 // reason and under the same safety argument: `C-c a` and
                 // `C-c c` are the first two lines of every org setup guide
@@ -3917,8 +3931,9 @@ impl Guest for Component {
         );
         lattice::plugin_host::grammar::register_ex_command(
             "org-roam-capture",
-            "Capture through the org-roam template keyed by the argument. A \
-             `kind = \"node\"` template files into the node at point.",
+            "Capture through an org-roam template: the menu of them, or the one \
+             keyed by the argument. A `kind = \"node\"` template files into the \
+             node at point; any other asks for a title and makes a new note.",
             &lattice::plugin_host::types::ExCommandSpec {
                 latency_class: LatencyClass::Reflex,
                 accepts_bang: false,
@@ -3926,7 +3941,8 @@ impl Guest for Component {
                 args_schema: Vec::new(),
                 surface_form: SurfaceForm::Keyword,
             },
-            ROAM_CREATE_PARSE,
+            // A key or nothing: no key opens the menu.
+            AGENDA_PARSE,
             ROAM_CAPTURE,
         );
         lattice::plugin_host::grammar::register_ex_command(
@@ -4030,6 +4046,13 @@ impl Guest for Component {
             },
             ROAM_DAILIES_DATE_PARSE,
             ROAM_DAILIES_GOTO_DATE,
+        );
+        register_action(
+            "org-roam-capture-title-submit",
+            "Create the note titled in `:org-roam-capture`'s prompt, from the \
+             template chosen before it",
+            &spec(),
+            ROAM_CAPTURE_TITLE_SUBMIT,
         );
         register_action(
             "org-roam-dailies-goto-date-submit",
@@ -10245,6 +10268,7 @@ impl GrammarCallbacks for Component {
             // OR.10 — the dailies prompt's second hop. Escape dispatches
             // nothing, so a dismissed prompt creates no file; an empty submit
             // is the same answer, said out loud.
+            ROAM_CAPTURE_TITLE_SUBMIT => Ok(roam_capture_title_submit(&ctx.args)),
             ROAM_DAILIES_GOTO_DATE_SUBMIT => {
                 let Some(text) = submitted_text(&ctx.args) else {
                     return Ok(vec![Effect::None]);
@@ -10669,72 +10693,7 @@ impl GrammarCallbacks for Component {
                     }
                     Ok(_) => return Ok(roam_create_from_capture(&ctx, doc, &title)),
                 }
-                let id = match host_services::new_uuid() {
-                    Ok(id) => id,
-                    // The one place this seam refuses rather than degrades — an
-                    // `:ID:` is written into the user's file and outlives the
-                    // session, so an empty one is worse than no note.
-                    Err(error) => {
-                        return Ok(vec![Effect::Echo(EchoPayload {
-                            level: EchoLevel::Error,
-                            text: format!("org-roam: cannot mint an id: {error}"),
-                        })]);
-                    }
-                };
-                let path = roam_new_note_path(&dir, &title);
-                // TWO effects, in order, and deliberately no trailing echo.
-                //
-                // `WriteToFile` can fail — an unresolvable path, a denied
-                // `fs:write` grant — and it reports that by setting the
-                // message. An `Echo` applied after it would overwrite exactly
-                // that, so a refused write would look like a successful one and
-                // the user would go hunting for a note that was never made. The
-                // new buffer IS the feedback when it works.
-                //
-                // `WriteToFile` RESOLVES the path to a buffer, so the note
-                // becomes a live unsaved buffer rather than only a file on
-                // disk. That is org-roam-capture's own model — a new note is a
-                // draft you finalize — and it is also why an abandoned draft
-                // never enters the index: the watcher sees it when it lands on
-                // disk, which is when the user saves.
-                //
-                // OR.13: `WriteToFile` is deliberately non-focusing — archive,
-                // refile and capture-relocation all rely on it NOT stealing
-                // focus when they move text into a file the user isn't
-                // looking at (see `cross-file-writes.md` §2). The stub-create
-                // path is not one of those callers: it exists to open a new
-                // note for the user to start typing into, so it must ALSO
-                // focus what it just wrote. `OpenBufferAt` does that, named
-                // explicitly by the same `path` `WriteToFile` resolves — the
-                // host applies effects in order (`handle_effect`), so the
-                // file exists on disk (and its buffer in the registry) before
-                // `OpenBufferAt` looks it up by path. Nothing here is
-                // inferred from "whatever was just opened", which is the
-                // hazard `cross-file-writes.md` §1 actually warns about.
-                Ok(vec![
-                    Effect::WriteToFile(WriteToFilePayload {
-                        path: path.clone(),
-                        anchor: lattice::plugin_host::types::FileAnchor::End,
-                        text: roam_find::new_node_text(&id, &title),
-                        cut: None,
-                        // The roam directory is a path the user configured; if it
-                        // does not exist that is worth saying, not papering over.
-                        create_parents: false,
-                        // OC.9: not saved. This is create-AND-OPEN, not a
-                        // commit — the buffer lands in front of the user to
-                        // write the note in, so it is a file they are looking
-                        // at and `:w` is theirs to press. (Roam CAPTURE is a
-                        // different path and does go through `write_at`.)
-                        save: false,
-                    }),
-                    Effect::OpenBufferAt(lattice::plugin_host::types::OpenBufferAtPayload {
-                        path: Some(path),
-                        position: Position { line: 0, byte: 0 },
-                        force: false,
-                        content: None,
-                        activate_minor: None,
-                    }),
-                ])
+                Ok(roam_create_stub(&dir, &title))
             }
             // OR.11a + OR.11b — the second hop: the chosen template becomes a
             // note.
@@ -12169,6 +12128,12 @@ fn roam_create_from_template(ctx: &ExCommandContext) -> Vec<Effect> {
         },
         _ => return roam_warn("org-roam: a template needs a title and a key"),
     };
+    roam_create(title, key, minted)
+}
+
+/// Create a note titled `title` through the template `key`: its questions,
+/// then its draft. `minted` is the id a caller is already waiting under.
+fn roam_create(title: String, key: String, minted: Option<String>) -> Vec<Effect> {
     let id = match minted.map(Ok).unwrap_or_else(host_services::new_uuid) {
         Ok(id) => id,
         // Refuses rather than degrades, for `:org-roam-create-node`'s reason:
@@ -12308,6 +12273,12 @@ fn roam_draft(
         // beats writing a note from a template the user is no longer looking at.
         return Err(roam_warn(&format!("org-roam: no template `{key}`")));
     };
+    // A `node` template has no file of its own to make a note in.
+    if template.target.is_node() {
+        return Err(roam_warn(&format!(
+            "org-roam: `{key}` files into the note at point; use `:org-roam-capture {key}` there"
+        )));
+    }
     let slug = roam_find::slug(title);
     // CD.7: the back-reference, when a create inside a capture parked one and
     // the option is on. The body is built with a sentinel in its place, so
@@ -12392,28 +12363,125 @@ fn roam_draft(
     })
 }
 
-/// `:org-roam-capture <key>` — capture through one roam template.
+/// A new note from the built-in stub, written and opened: what creating a note
+/// does when no roam template is configured.
+fn roam_create_stub(dir: &str, title: &str) -> Vec<Effect> {
+    let id = match host_services::new_uuid() {
+        Ok(id) => id,
+        // The one place this seam refuses rather than degrades — an
+        // `:ID:` is written into the user's file and outlives the
+        // session, so an empty one is worse than no note.
+        Err(error) => {
+            return vec![Effect::Echo(EchoPayload {
+                level: EchoLevel::Error,
+                text: format!("org-roam: cannot mint an id: {error}"),
+            })];
+        }
+    };
+    let path = roam_new_note_path(dir, title);
+    // TWO effects, in order, and deliberately no trailing echo.
+    //
+    // `WriteToFile` can fail — an unresolvable path, a denied
+    // `fs:write` grant — and it reports that by setting the
+    // message. An `Echo` applied after it would overwrite exactly
+    // that, so a refused write would look like a successful one and
+    // the user would go hunting for a note that was never made. The
+    // new buffer IS the feedback when it works.
+    //
+    // `WriteToFile` RESOLVES the path to a buffer, so the note
+    // becomes a live unsaved buffer rather than only a file on
+    // disk. That is org-roam-capture's own model — a new note is a
+    // draft you finalize — and it is also why an abandoned draft
+    // never enters the index: the watcher sees it when it lands on
+    // disk, which is when the user saves.
+    //
+    // `WriteToFile` is deliberately non-focusing — archive,
+    // refile and capture-relocation all rely on it NOT stealing
+    // focus when they move text into a file the user isn't
+    // looking at (see `cross-file-writes.md` §2). The stub-create
+    // path is not one of those callers: it exists to open a new
+    // note for the user to start typing into, so it must ALSO
+    // focus what it just wrote. `OpenBufferAt` does that, named
+    // explicitly by the same `path` `WriteToFile` resolves — the
+    // host applies effects in order (`handle_effect`), so the
+    // file exists on disk (and its buffer in the registry) before
+    // `OpenBufferAt` looks it up by path. Nothing here is
+    // inferred from "whatever was just opened", which is the
+    // hazard `cross-file-writes.md` §1 actually warns about.
+    vec![
+        Effect::WriteToFile(WriteToFilePayload {
+            path: path.clone(),
+            anchor: lattice::plugin_host::types::FileAnchor::End,
+            text: roam_find::new_node_text(&id, &title),
+            cut: None,
+            // The roam directory is a path the user configured; if it
+            // does not exist that is worth saying, not papering over.
+            create_parents: false,
+            // OC.9: not saved. This is create-AND-OPEN, not a
+            // commit — the buffer lands in front of the user to
+            // write the note in, so it is a file they are looking
+            // at and `:w` is theirs to press. (Roam CAPTURE is a
+            // different path and does go through `write_at`.)
+            save: false,
+        }),
+        Effect::OpenBufferAt(lattice::plugin_host::types::OpenBufferAtPayload {
+            path: Some(path),
+            position: Position { line: 0, byte: 0 },
+            force: false,
+            content: None,
+            activate_minor: None,
+        }),
+    ]
+}
+
+/// `:org-roam-capture [key]` — capture through a roam template, template first.
 ///
-/// A `kind = "node"` template files into the node at point: the innermost
-/// entry with an `:ID:`, or the file's own node, resolved as
+/// Without a key, the menu of every roam template; its rows come back here
+/// with one. A `kind = "node"` template files into the node at point: the
+/// innermost entry with an `:ID:`, or the file's own node, resolved as
 /// `:org-roam-backlinks` resolves it. The id and the file are carried to the
-/// draft, and the write finds the id again when it files.
+/// draft, and the write finds the id again when it files. Any other template
+/// makes a new note, so its title is asked next. With no templates configured
+/// the title is asked straight away and the built-in stub is written, as
+/// `:org-roam-create-node` writes it.
 fn roam_capture(ctx: &ExCommandContext, doc: &Document) -> Vec<Effect> {
     let key = match &ctx.args {
-        Args::String(k) if !k.trim().is_empty() => k.trim().to_string(),
-        _ => return roam_warn("org-roam: which template? `:org-roam-capture <key>`"),
+        Args::String(k) if !k.trim().is_empty() => Some(k.trim().to_string()),
+        _ => None,
     };
+    if roam_scan::roam_directory().is_none() {
+        return roam_warn(&roam_scan::not_configured());
+    }
     let set = match roam_templates::read() {
         Ok(set) => set,
+        Err(capture_templates::TemplateError::Unset) => {
+            return match key {
+                None => roam_title_prompt("", "Title: "),
+                Some(key) => roam_warn(&format!(
+                    "org-roam: no template `{key}`: `org.roam-capture-templates` is unset"
+                )),
+            };
+        }
         Err(e) => return roam_warn(&e.message_for(capture_templates::TemplateList::Roam)),
+    };
+    let Some(key) = key else {
+        return vec![Effect::OpenTransient(
+            lattice::plugin_host::types::OpenTransientPayload {
+                source: CAPTURE_TRANSIENT.to_string(),
+                args: Args::String(ORG_TRANSIENT_ROAM_CAPTURE.to_string()),
+            },
+        )];
     };
     let Some(template) = set.by_key(&key) else {
         return roam_warn(&format!("org-roam: no template `{key}`"));
     };
     if !template.target.is_node() {
-        return roam_warn(&format!(
-            "org-roam: `{key}` makes a new note; start it from `:org-roam-find-node`"
-        ));
+        let label = if template.description.is_empty() {
+            key.clone()
+        } else {
+            template.description.clone()
+        };
+        return roam_title_prompt(&key, &format!("Title ({label}): "));
     }
     let read = |n: u32| doc.line(n);
     let Some(id) = roam_backlinks::node_id_at(&read, doc.line_count(), ctx.cursor.line) else {
@@ -12440,6 +12508,85 @@ fn roam_capture(ctx: &ExCommandContext, doc: &Document) -> Vec<Effect> {
         }
         Ok(draft) => draft.open(),
     }
+}
+
+/// Ask the new note's title; the submit carries `key` beside it.
+///
+/// An empty `key` is the built-in stub, when no template is configured.
+fn roam_title_prompt(key: &str, prompt: &str) -> Vec<Effect> {
+    vec![Effect::OpenPrompt(
+        lattice::plugin_host::types::OpenPromptPayload {
+            prompt: prompt.to_string(),
+            initial: String::new(),
+            on_submit_action: "org-roam-capture-title-submit".to_string(),
+            buffer_name: (!key.is_empty()).then(|| key.to_string()),
+        },
+    )]
+}
+
+/// The title prompt's submit: `args` is `[title, key]`, the key smuggled by
+/// [`roam_title_prompt`]. No key is the built-in stub.
+fn roam_capture_title_submit(args: &Args) -> Vec<Effect> {
+    let Some(title) = submitted_text(args)
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    else {
+        return roam_warn("org-roam: a new note needs a title");
+    };
+    match smuggled_name(args).filter(|k| !k.trim().is_empty()) {
+        Some(key) => roam_create(title, key, None),
+        None => match roam_scan::roam_directory() {
+            Some(dir) => roam_create_stub(&dir, &title),
+            None => roam_warn(&roam_scan::not_configured()),
+        },
+    }
+}
+
+/// `:org-roam-capture`'s menu: every roam template, each row dispatching
+/// `:org-roam-capture <key>`.
+fn roam_capture_menu() -> Result<lattice::plugin_host::types::TransientSpec, String> {
+    use lattice::plugin_host::types::{
+        TransientAction, TransientGroup, TransientItem, TransientItemKind, TransientSpec,
+    };
+    let set =
+        roam_templates::read().map_err(|e| e.message_for(capture_templates::TemplateList::Roam))?;
+    let mut items: Vec<TransientItem> = set
+        .templates
+        .iter()
+        .map(|t| TransientItem {
+            key: vec![t.key.clone()],
+            label: if t.description.is_empty() {
+                t.key.clone()
+            } else {
+                t.description.clone()
+            },
+            // The one difference a row has to show: whether choosing it asks
+            // for a title or files where the cursor is.
+            description: if t.target.is_node() {
+                "into this note".to_string()
+            } else {
+                String::new()
+            },
+            kind: TransientItemKind::Action(TransientAction {
+                command: "org-roam-capture".to_string(),
+                args: Args::String(t.key.clone()),
+            }),
+        })
+        .collect();
+    items.push(TransientItem {
+        key: vec!["q".to_string()],
+        label: "quit".to_string(),
+        description: String::new(),
+        kind: TransientItemKind::Dismiss,
+    });
+    Ok(TransientSpec {
+        title: "Roam capture".to_string(),
+        groups: vec![TransientGroup {
+            label: String::new(),
+            items,
+        }],
+        footer: (!set.skipped.is_empty()).then(|| format!("skipped: {}", set.skipped.join("; "))),
+    })
 }
 
 /// A capture into the existing node `id` in `file`, resolved far enough to open.
@@ -12535,9 +12682,12 @@ fn roam_template_menu(
     // reason is echoed, rather than opening empty.
     let set =
         roam_templates::read().map_err(|e| e.message_for(capture_templates::TemplateList::Roam))?;
+    // A `node` template files into an existing note, so it has no place in a
+    // menu that makes one.
     let mut items: Vec<TransientItem> = set
         .templates
         .iter()
+        .filter(|t| !t.target.is_node())
         .map(|t| TransientItem {
             key: vec![t.key.clone()],
             // A row with no description is labelled by its key — the menu is
@@ -12560,6 +12710,13 @@ fn roam_template_menu(
             }),
         })
         .collect();
+    if items.is_empty() {
+        return Err(
+            "org-roam: every roam template files into an existing note; \
+                    none makes a new one"
+                .to_string(),
+        );
+    }
     // A menu with no way out is a trap, and here the escape matters more than
     // usual: dismissing must leave NO note, which it does — the write is the
     // second hop and dismissing never reaches it.
@@ -13103,6 +13260,9 @@ impl exports::lattice::plugin_host::transient_source::Guest for Component {
             // reason as the menus above.
             if key == export::TRANSIENT_KEY {
                 return export::dispatcher_menu();
+            }
+            if key == ORG_TRANSIENT_ROAM_CAPTURE {
+                return roam_capture_menu();
             }
         }
 

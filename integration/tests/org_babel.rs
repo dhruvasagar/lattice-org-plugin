@@ -716,6 +716,22 @@ async fn a_missing_interpreter_reports_the_spawn_error() {
     );
 }
 
+/// A block above 1.2 million blank lines: short lines cost the split more
+/// than their bytes do, so a step is bounded by lines too. The plan reads
+/// the file and the block runs; the file is past the bounds a result is
+/// written within, so the output goes to `*org-babel*`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_of_a_million_blank_lines_plans_in_steps() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = format!("{}{}", sh_doc("echo hi"), "\n".repeat(1_200_000));
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    goto_line(&mut editor, 2);
+    press(&mut editor, "<C-c><C-c>");
+    let echo = echoed(&mut editor, "too large to write the result into").await;
+    assert!(echo.contains(":org-babel-output"), "{echo}");
+}
+
 /// A CRLF file's lines carry the `\r` a key reads and the plan's split
 /// drops: the block is found, and runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1321,7 +1337,7 @@ async fn a_result_too_large_to_place_is_kept_in_the_output() {
     press(&mut editor, "<C-c><C-c>");
     assert_eq!(
         echoed(&mut editor, "too large").await,
-        "org: the file is too large to write the result into (over 100000 lines, 3 MB or 20000 \
+        "org: the file is too large to write the result into (over 70000 lines, 3 MB or 20000 \
          `#+` lines) — :org-babel-output shows the sh block's output"
     );
     assert!(!text(&editor).contains("#+RESULTS:"));

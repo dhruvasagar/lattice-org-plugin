@@ -45,6 +45,12 @@ pub(crate) const EV_PLAN_STEP: &str = "org/babel-plan-step";
 /// split over several steps, never searched to its end in one.
 const SPLIT_BYTES: usize = 1 << 20;
 
+/// How many lines a split step makes at most. Each costs up to 270 fuel on
+/// top of its bytes (measured, on 1 MB of blank lines: 283M fuel, three
+/// times the budget, under [`SPLIT_BYTES`] alone), so this many is a sixth
+/// of the budget however short the lines.
+const SPLIT_LINES: usize = 60_000;
+
 /// About how many lines a step reads. A line that is not a keyword costs a
 /// hundred or so fuel and a block about 20,000 (measured; a block counts as
 /// [`block::BLOCK_LINES`] lines besides its own), so a step stays under a
@@ -59,7 +65,7 @@ const CLAIMS_READ: usize = 1_000;
 /// header lookup, a `:results` and `:var` resolution and a noweb expansion
 /// of its body: tens of thousands of fuel, so this many is a tenth of the
 /// budget with room for bodies larger than most.
-const PLAN_BLOCKS: usize = 200;
+pub(crate) const PLAN_BLOCKS: usize = 200;
 
 /// The most code a tangle step plans, on top of [`PLAN_BLOCKS`]: a noweb
 /// reference can make one block's tangled body far larger than the block,
@@ -79,6 +85,60 @@ mod text {
     pub(super) type Lines<'a> = Vec<&'a str>;
 }
 use text::Text;
+
+/// A text read in steps, as a plan reads its buffer: split into lines
+/// [`SPLIT_BYTES`] a step, then read [`READ_LINES`] a step. For a walk that
+/// holds its own copy of the text (export's), so it can plan over one read
+/// rather than reading again each step.
+pub(crate) struct Reading {
+    text: Text,
+    at: usize,
+    scan: usize,
+    build: Option<IndexBuild>,
+    index: Option<Index>,
+}
+
+impl Reading {
+    pub(crate) fn new(text: String) -> Self {
+        Reading {
+            text: Text::new(text, |_| Vec::new()),
+            at: 0,
+            scan: 0,
+            build: None,
+            index: None,
+        }
+    }
+
+    /// Read a step further: `true` once the text is read, which may be
+    /// this step.
+    pub(crate) fn step(&mut self) -> bool {
+        if self.index.is_some() {
+            return true;
+        }
+        let Some(build) = &mut self.build else {
+            let (at, scan) = (&mut self.at, &mut self.scan);
+            if self.text.with_dependent_mut(|owner, lines| {
+                split(owner, at, scan, lines, SPLIT_BYTES, SPLIT_LINES)
+            }) {
+                self.build = Some(IndexBuild::new());
+            }
+            return false;
+        };
+        if !build.step(self.text.borrow_dependent(), READ_LINES) {
+            return false;
+        }
+        self.index = self.build.take().map(IndexBuild::finish);
+        true
+    }
+
+    /// The text as read, once [`step`](Self::step) has said it is.
+    pub(crate) fn parsed(&self) -> Option<Parsed<'_>> {
+        Some(Parsed::over(
+            self.text.borrow_dependent(),
+            self.index.as_ref()?,
+        ))
+    }
+}
 
 thread_local! {
     /// The plans in flight, oldest first.
@@ -370,8 +430,9 @@ impl Plan {
         } = self;
         let next = match stage {
             Stage::Split { at, scan } => {
-                let done = text
-                    .with_dependent_mut(|owner, lines| split(owner, at, scan, lines, SPLIT_BYTES));
+                let done = text.with_dependent_mut(|owner, lines| {
+                    split(owner, at, scan, lines, SPLIT_BYTES, SPLIT_LINES)
+                });
                 if !done {
                     return Step::More;
                 }
@@ -686,15 +747,17 @@ impl Plan {
 }
 
 /// Look at the next `size` bytes of `text`, from `scan`, and split onto
-/// `lines` what they finish: from byte `at` to just past the last newline
-/// among them, or to the end. `at` and `scan` move on; `true` once the
-/// whole text is split. Whole lines only, so the lines are `text.lines()`'s.
+/// `lines` what they finish, `max_lines` at most: from byte `at` to just
+/// past the last newline among them (or the last line taken), or to the
+/// end. `at` and `scan` move on; `true` once the whole text is split. Whole
+/// lines only, so the lines are `text.lines()`'s.
 fn split<'a>(
     text: &'a String,
     at: &mut usize,
     scan: &mut usize,
     lines: &mut Vec<&'a str>,
     size: usize,
+    max_lines: usize,
 ) -> bool {
     let bytes = text.as_bytes();
     let from = (*scan).max(*at);
@@ -718,7 +781,23 @@ fn split<'a>(
             Some(n) => {
                 let first = &text[*at..from + n];
                 lines.push(first.strip_suffix('\r').unwrap_or(first));
-                lines.extend(text[from + n + 1..cut].lines());
+                let room = max_lines.saturating_sub(1);
+                let before = lines.len();
+                lines.extend(text[from + n + 1..cut].lines().take(room));
+                if lines.len() - before == room {
+                    // Stopped at the cap, or exactly at it: the next step
+                    // starts past the newline that ends the last line taken.
+                    let end = lines.last().map_or(from + n, |l| {
+                        l.as_ptr() as usize - text.as_ptr() as usize + l.len()
+                    });
+                    let next = match bytes.get(end..end + 2) {
+                        Some(b"\r\n") => end + 2,
+                        _ => (end + 1).min(bytes.len()),
+                    };
+                    *at = next;
+                    *scan = next;
+                    return *at == bytes.len();
+                }
             }
             // The end, with no newline after the last line: it is the
             // rest of the text, which `lines` would also give whole.
@@ -881,15 +960,58 @@ mod tests {
             "a line longer than any step's look\nshort\n",
             "\n\n\n",
             "",
+            "a\r\n\r\n\n\rx\r\n",
         ];
         for t in texts {
             let text = t.repeat(3);
             for size in [0, 1, 2, 3, 7, SPLIT_BYTES] {
-                let mut lines = Vec::new();
-                let (mut at, mut scan) = (0, 0);
-                while !split(&text, &mut at, &mut scan, &mut lines, size) {}
-                assert_eq!(lines, text.lines().collect::<Vec<_>>(), "{t:?} by {size}");
+                for max in [1, 2, 3, 5, SPLIT_LINES] {
+                    let mut lines = Vec::new();
+                    let (mut at, mut scan) = (0, 0);
+                    while !split(&text, &mut at, &mut scan, &mut lines, size, max) {}
+                    let what = format!("{t:?} by {size} bytes, {max} lines");
+                    assert_eq!(lines, text.lines().collect::<Vec<_>>(), "{what}");
+                }
             }
         }
+    }
+
+    /// A text read in steps is read as it is in one: its lines, and its
+    /// blocks, past a split step's line cap.
+    #[test]
+    fn a_reading_in_steps_is_the_reading_in_one() {
+        let text = format!(
+            "#+begin_src sh\necho a\n#+end_src\n{}#+begin_src sh\necho b\n#+end_src\n",
+            "\n".repeat(SPLIT_LINES * 2 + 7)
+        );
+        let mut reading = Reading::new(text.clone());
+        let mut steps = 0;
+        while !reading.step() {
+            steps += 1;
+        }
+        assert!(steps > 2, "split over steps: {steps}");
+        let read = reading.parsed().expect("read");
+        let lines: Vec<&str> = text.lines().collect();
+        let whole = Parsed::new(&lines);
+        assert_eq!(read.lines, &lines[..]);
+        assert_eq!(read.blocks, whole.blocks);
+    }
+
+    /// A step makes no more than its lines, however short they are.
+    #[test]
+    fn a_split_step_is_bounded_by_lines() {
+        let text = "\n".repeat(10);
+        let (mut lines, mut at, mut scan) = (Vec::new(), 0, 0);
+        assert!(!split(
+            &text,
+            &mut at,
+            &mut scan,
+            &mut lines,
+            SPLIT_BYTES,
+            4
+        ));
+        assert_eq!(lines.len(), 4);
+        while !split(&text, &mut at, &mut scan, &mut lines, SPLIT_BYTES, 4) {}
+        assert_eq!(lines.len(), 10);
     }
 }

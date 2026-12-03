@@ -1118,6 +1118,40 @@ async fn a_file_too_large_for_one_call_is_exported_in_steps() {
     );
 }
 
+/// The same file with 200 blocks whose results are exported: their runs
+/// are planned over the one read of the file, a batch of blocks a step,
+/// and every result lands in the export.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_too_large_for_one_call_runs_its_blocks_and_exports_in_steps() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let section = "* A heading\n\
+                   - [ ] an item\n  continued\n\
+                   | a | b |\n|---+---|\n| 1 | 2 |\n\
+                   #+begin_src sh\necho x\n#+end_src\n\
+                   A paragraph of text.\n";
+    let mut doc = String::new();
+    for i in 0..4_000 {
+        let mut s = section.replace("A heading", &format!("Heading {i}"));
+        if i % 20 == 0 {
+            s = s.replace(
+                "#+begin_src sh\necho x",
+                &format!("#+begin_src sh :exports results\necho result-{i}"),
+            );
+        }
+        doc.push_str(&s);
+    }
+    let (mut editor, _loader) = babel_export_editor(base.path(), &doc, false).await;
+    let md = base.path().join("notes.md");
+    export_markdown(&mut editor, &md).await;
+    let written = std::fs::read_to_string(&md)
+        .unwrap_or_else(|_| panic!("nothing written; the echo is {:?}", last_echo(&editor)));
+    for i in [0, 1_000, 3_980] {
+        assert!(written.contains(&format!("result-{i}")), "result {i}");
+    }
+    assert!(written.contains("Heading 3999"), "the last section");
+}
+
 /// The file's options and macros shape what is exported, and what it asks
 /// for that the export does not do is named in the closing echo rather than
 /// dropped.

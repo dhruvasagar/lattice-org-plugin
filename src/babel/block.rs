@@ -762,12 +762,14 @@ impl Fnv {
 /// The most lines, bytes and `#+` lines of a file [`find_by_keys`] is
 /// given in one events-seam call. Measured in the plugin's wasm, the split
 /// and the find cost about 360 fuel a short line (13 a byte of long ones)
-/// and 1,200 more a `#+` line. The three bounds hold the worst file within
-/// them (100,000 short lines, 20,000 of them markers) near 65M of the
-/// call's 100M, while a large prose file with a few blocks is read. Past any, a result is not written:
+/// and 1,200 more a `#+` line; a whole read with its marker count, about
+/// 900 a line on a file of named blocks with results. The three bounds hold
+/// the worst file within them near 65M of the call's 100M (70,000 lines:
+/// 60M at 1.4 MB, 65M at 2.5 MB; 100,000 lines was 84M), while a large
+/// prose file with a few blocks is read. Past any, a result is not written:
 /// the file cannot be read in one call, and an edit must be worked out from
 /// the text it lands on (`org-babel.md` §5.5).
-pub(crate) const FIND_LINES: usize = 100_000;
+pub(crate) const FIND_LINES: usize = 70_000;
 /// See [`FIND_LINES`].
 pub(crate) const FIND_BYTES: usize = 3 << 20;
 /// See [`FIND_LINES`].

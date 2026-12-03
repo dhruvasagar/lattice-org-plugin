@@ -241,9 +241,10 @@ pub(crate) enum Settled {
     Cancelled,
 }
 
-/// The runs an export plans, a few blocks a step: each plan reads the
-/// whole file more than once (header arguments, `:var`, noweb), so a
-/// file's every block in one call could exceed a call's budget.
+/// The runs an export plans, a batch of blocks a step, over one read of the
+/// file: each block's header arguments, `:var` chain and noweb cost tens of
+/// thousands of fuel, so a file's every block in one call could exceed a
+/// call's budget.
 pub(crate) struct Planning {
     /// The blocks the export shows the results of, still to plan.
     queue: VecDeque<SrcBlock>,

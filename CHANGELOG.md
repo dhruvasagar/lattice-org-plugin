@@ -26,6 +26,17 @@
   body changed in that moment is not run, and says so.
   `:org-babel-execute-subtree` and `:org-babel-remove-result` find their
   line the same way.
+- **Exporting a large file that runs its blocks finishes.** An export
+  read the whole file again for every block or two it planned, and put
+  each fresh result in by walking the file twice more, so a 40,000-line
+  file with 200 `:exports results` blocks stopped part way with nothing
+  written. It reads the file once, plans 200 blocks a step, and exports in
+  about a second. A file past the bounds a result is written into a buffer
+  within (70,000 lines, 3 MB or 20,000 `#+` lines) runs none of its
+  blocks for the export, exports the results it already has, and says so.
+- **A file with a long run of blank lines plans.** Splitting it cost far
+  more than its size suggested, enough to stop org's background work and
+  every block running in it; a step now splits at most 60,000 lines.
 - **`C-c C-c` runs a block in a file with CRLF line endings.** It read
   each line with its `\r`, so no `#+end_src` matched and it said it had
   nothing to do.
@@ -49,7 +60,7 @@
   org's background side stopped. They now find the one block they need,
   about a third of the work on a 20,000-line file and a fifth on one that
   is nothing but blocks; a file of 9,000 blocks and one of 60,000 lines of
-  prose are tested. A file of more than 100,000 lines, 3 MB or 20,000
+  prose are tested. A file of more than 70,000 lines, 3 MB or 20,000
   `#+` lines is refused with a message, and the block's output kept in
   `:org-babel-output`: the result must be worked out from the text it goes
   into, in one piece.

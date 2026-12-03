@@ -38,7 +38,10 @@ use super::parse::{self, Context, Doc, ElementKind, FlatSection, Headline};
 use super::sink::{self, Sink};
 use super::targets::Targets;
 use super::Host;
-use crate::babel::block::{find_by_keys, BlockKey, Parsed};
+use crate::babel::block::{
+    find_by_keys, lines_within, markers_within, BlockKey, FIND_BYTES, FIND_LINES, FIND_MARKERS,
+};
+use crate::babel::planner::{Reading, PLAN_BLOCKS};
 use crate::babel::results::{insertion_edit, Insertion};
 use crate::babel::run::RunRequest;
 use crate::lattice::plugin_host::host_services;
@@ -81,11 +84,6 @@ const STEP_BYTES: usize = 64 * 1024;
 /// file's properties are known: each is a header-argument merge of a few
 /// short strings, so this many is a small part of a step's budget.
 const BLOCKS_PER_STEP: usize = 512;
-
-/// About how many lines of reading a step's planning may do: a block's plan
-/// reads the whole file a few times, so a step plans this many lines' worth
-/// of blocks, and always one.
-const PLAN_LINES: usize = 100_000;
 
 /// An output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -491,11 +489,15 @@ pub(crate) enum Step {
 enum Eval {
     /// Not looked at yet: the parse decides what runs.
     Unread,
-    Planning(Box<Planning>),
+    /// Reading the copy, then planning the runs over that one read.
+    Planning(Box<(Reading, Planning)>),
     /// Asked; waiting for `y`.
     Asking(Vec<RunRequest>),
     /// Running; this many blocks have yet to settle.
     Running(usize),
+    /// Every block settled: the copy, with their results, is parsed again
+    /// in the next step rather than in the last settle's.
+    Settled,
     /// Nothing more to run.
     Done,
 }
@@ -537,6 +539,11 @@ pub(crate) struct Run {
     eval: Eval,
     /// What the user is told when the run ends: why blocks did not run.
     notes: Vec<Effect>,
+    /// Whether [`notes`](Self::notes) says the file was too large for its
+    /// fresh results.
+    too_large_noted: bool,
+    /// Whether a fresh result went into the copy, so it is parsed again.
+    spliced: bool,
     /// Set once the parse is done.
     render: Option<Render>,
 }
@@ -650,6 +657,8 @@ impl Run {
             scan: Default::default(),
             eval: Eval::Unread,
             notes: Vec::new(),
+            too_large_noted: false,
+            spliced: false,
             render: None,
             budget: STEP_BYTES,
             text,
@@ -851,8 +860,27 @@ impl Run {
         match &mut self.eval {
             Eval::Done => None,
             Eval::Asking(_) | Eval::Running(_) => Some(Step::Wait(Vec::new())),
+            Eval::Settled => {
+                self.eval = Eval::Done;
+                // Nothing changed when no result went in: the parse stands.
+                if self.spliced {
+                    self.reparse();
+                }
+                Some(Step::More)
+            }
             Eval::Unread => {
-                let lines: Vec<&str> = self.text.lines().collect();
+                // A file past the bounds a fresh result goes in within runs
+                // nothing: a run whose result is thrown away is a program run
+                // for nothing.
+                let Some(lines) = lines_within(&self.text, FIND_LINES, FIND_BYTES)
+                    .filter(|lines| markers_within(lines, FIND_MARKERS))
+                else {
+                    if !self.scan.runnable(None).is_empty() {
+                        self.note_too_large();
+                    }
+                    self.eval = Eval::Done;
+                    return None;
+                };
                 let within = if self.request.subtree {
                     crate::babel::block::subtree_at(&lines, self.line)
                 } else {
@@ -875,13 +903,20 @@ impl Run {
                     Ok(l) => l.clone(),
                     Err(why) => return Some(Step::Done(vec![echo(EchoLevel::Error, why.clone())])),
                 };
-                self.eval = Eval::Planning(Box::new(Planning::new(runnable, languages)));
+                // The copy does not change until the runs settle, so it is
+                // read once, in steps, and every block planned over it.
+                self.eval = Eval::Planning(Box::new((
+                    Reading::new(self.text.clone()),
+                    Planning::new(runnable, languages),
+                )));
                 Some(Step::More)
             }
-            Eval::Planning(planning) => {
-                let lines: Vec<&str> = self.text.lines().collect();
-                // Each block's plan reads the file a few times over.
-                let count = (PLAN_LINES / lines.len().max(1)).max(1);
+            Eval::Planning(plan) => {
+                let (reading, planning) = &mut **plan;
+                if !reading.step() {
+                    return Some(Step::More);
+                }
+                let doc = reading.parsed()?;
                 let base = self.request.source.rsplit_once('/').map(|(dir, _)| {
                     if dir.is_empty() {
                         "/"
@@ -889,8 +924,7 @@ impl Run {
                         dir
                     }
                 });
-                let doc = Parsed::new(&lines);
-                match planning.step(&doc, self.request.buffer, self.id, base, count) {
+                match planning.step(&doc, self.request.buffer, self.id, base, PLAN_BLOCKS) {
                     Err(why) => Some(Step::Done(vec![echo(EchoLevel::Error, why)])),
                     Ok(true) => Some(Step::More),
                     Ok(false) => {
@@ -957,16 +991,38 @@ impl Run {
             self.splice(&key, &body, insertion);
         }
         if last {
-            self.eval = Eval::Done;
-            self.reparse();
+            self.eval = Eval::Settled;
         }
         last
     }
 
     /// Put a block's fresh result into the copy, where babel would put it in
     /// the file.
+    /// Say, once, that the file is too large for fresh results.
+    fn note_too_large(&mut self) {
+        if std::mem::replace(&mut self.too_large_noted, true) {
+            return;
+        }
+        self.notes.push(echo(
+            EchoLevel::Info,
+            format!(
+                "org: the file is too large to run its blocks for the export (over {FIND_LINES} \
+                 lines, {} MB or {FIND_MARKERS} `#+` lines), so it shows the results in the file",
+                FIND_BYTES >> 20
+            ),
+        ));
+    }
+
+    /// A file past the bounds a result is written into a buffer within
+    /// keeps the result it had, as the buffer would.
     fn splice(&mut self, key: &str, body: &[String], insertion: Insertion) {
-        let lines: Vec<&str> = self.text.lines().collect();
+        let Some(lines) = lines_within(&self.text, FIND_LINES, FIND_BYTES)
+            .filter(|lines| markers_within(lines, FIND_MARKERS))
+        else {
+            // It grew past them with the results already in.
+            self.note_too_large();
+            return;
+        };
         let Some(block) =
             BlockKey::decode(key).and_then(|k| find_by_keys(&lines, &[k]).pop().flatten())
         else {
@@ -976,8 +1032,17 @@ impl Run {
         else {
             return;
         };
-        let start = byte_at(&self.text, edit.start);
-        let end = byte_at(&self.text, edit.end);
+        // Where a line starts is where its slice of the text does: no walk
+        // of the text up to it.
+        let base = self.text.as_ptr() as usize;
+        let at = |(line, byte): (u32, u32)| {
+            lines
+                .get(line as usize)
+                .map_or(self.text.len(), |l| l.as_ptr() as usize - base)
+                .saturating_add(byte as usize)
+                .min(self.text.len())
+        };
+        let (start, end) = (at(edit.start), at(edit.end));
         // The cursor's line, for a subtree export, moves with what changed
         // above it.
         if edit.start.0 < self.line {
@@ -986,6 +1051,7 @@ impl Run {
             self.line = (i64::from(self.line) + added - removed).max(0) as u32;
         }
         self.text.replace_range(start..end, &edit.text);
+        self.spliced = true;
     }
 
     /// Parse the copy again, now that it holds the blocks' results.
@@ -1122,17 +1188,6 @@ fn chunks(text: &str, budget: usize) -> Vec<(Range<usize>, u32)> {
     }
     out.push((from..at, first));
     out
-}
-
-/// The byte offset in `text` of `(line, byte)`; the line past the last is
-/// the end of the text.
-fn byte_at(text: &str, (line, byte): (u32, u32)) -> usize {
-    let start = text
-        .split_inclusive('\n')
-        .take(line as usize)
-        .map(str::len)
-        .sum::<usize>();
-    (start + byte as usize).min(text.len())
 }
 
 fn echo(level: EchoLevel, text: impl Into<String>) -> Effect {
@@ -1387,7 +1442,7 @@ mod tests {
     /// `sh`'s fresh result for the block in `text` named `name`.
     fn ran(text: &str, name: &str, output: &str) -> Settled {
         let lines: Vec<&str> = text.lines().collect();
-        let doc = Parsed::new(&lines);
+        let doc = crate::babel::block::Parsed::new(&lines);
         let block = doc.named(name).unwrap_or_else(|| panic!("no block {name}"));
         let spec =
             crate::babel::results::ResultsSpec::parse(&[], false).unwrap_or_else(|e| panic!("{e}"));
@@ -1401,6 +1456,60 @@ mod tests {
     const RAN: &str = "* A\n#+NAME: one\n#+begin_src sh :exports results\necho x\n#+end_src\n\n\
                        #+RESULTS: one\n: stale-one\n\n\
                        #+NAME: two\n#+begin_src sh :exports both\necho y\n#+end_src\n";
+
+    /// A file past the bounds a result is written into a buffer within
+    /// runs none of its blocks for the export: it exports the results it
+    /// has, and the closing echo says why.
+    #[test]
+    fn a_file_too_large_for_fresh_results_runs_nothing() {
+        let text = format!("{RAN}{}", "#+KEYWORD: x\n".repeat(FIND_MARKERS + 1));
+        let mut run = Run::new(
+            1,
+            request(Backend::Html),
+            Some(text),
+            Vec::new(),
+            When { local_secs: 0 },
+            Rc::new(Files(Default::default())),
+            Configured {
+                stylesheet: Stylesheet::None,
+                babel: BabelConfig {
+                    enabled: true,
+                    confirm: false,
+                    languages: Ok(Vec::new()),
+                },
+                ..Configured::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        // `finish` refuses a step that runs or asks.
+        let out = loop {
+            match run.step() {
+                Step::More => {}
+                Step::Done(effects) => break written(&effects).1.to_string(),
+                other => panic!("ran or asked: {other:?}"),
+            }
+        };
+        assert!(out.contains("stale-one"), "{out}");
+        let said = |e: &Effect| matches!(e, Effect::Echo(p) if p.text.contains("too large to run"));
+        assert_eq!(run.notes.iter().filter(|e| said(e)).count(), 1);
+    }
+
+    /// A file that grows past those bounds as results go in keeps the
+    /// results it has from then on, and the closing echo says why, once.
+    #[test]
+    fn a_file_too_large_for_fresh_results_exports_the_old_ones() {
+        let text = format!("{RAN}{}", "#+KEYWORD: x\n".repeat(FIND_MARKERS + 1));
+        let mut run = running(&text, 2);
+        assert!(!run.settle(ran(&text, "one", "fresh-one")));
+        assert!(run.settle(ran(&text, "two", "fresh-two")));
+        let said = |e: &Effect| matches!(e, Effect::Echo(p) if p.text.contains("too large"));
+        assert_eq!(run.notes.iter().filter(|e| said(e)).count(), 1);
+        let out = finish(run);
+        assert!(
+            out.contains("stale-one") && !out.contains("fresh-one"),
+            "{out}"
+        );
+    }
 
     /// A block's fresh result replaces its old one in the export — not in
     /// the text the run was handed, a copy — and a block that gained its

@@ -2432,7 +2432,8 @@ impl Guest for Component {
                 });
                 publish_clock_segment();
             }
-            // OB.6: a run request from babel's `C-c C-c`.
+            // Babel: a key's plan request, then the run the plan starts.
+            babel::run::EV_PLAN => babel::run::on_plan(&p.payload),
             babel::run::EV_RUN => babel::jobs::on_run(&p.payload),
             babel::run::EV_CANCEL => babel::jobs::on_cancel(&p.payload),
             export::pipeline::EV_REQUESTED => export::pipeline::on_requested(&p.payload),

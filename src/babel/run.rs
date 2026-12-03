@@ -1,12 +1,13 @@
-//! Starting a run, from `C-c C-c` on the grammar seam (OB.6, design §2–§3).
+//! Planning and starting a run (design §5.5).
 //!
-//! The action does no I/O. It reads the block, claims it in the store (so a
-//! second `C-c C-c` is refused and the running sign can find it), and hands
-//! org's own events seam the run request — where the script is written and
-//! the process spawned. Not here: a grammar action runs on the host's
-//! SYNCHRONOUS linker, where a WASI filesystem call panics inside
-//! wasmtime-wasi, and a file write on the keystroke path is the I/O paramount
-//! goal #1 keeps off it anyway.
+//! A babel key sends a [`PlanRequest`] and returns: planning reads the
+//! whole buffer and asks about every block, which is work that grows with
+//! the file, and a grammar call runs while the editor waits. The events seam
+//! reads the buffer with `buffer-text`, plans over one [`Parsed`] read of
+//! it, and posts the confirm, or claims the blocks in the store (so a second
+//! run is refused and the running sign can find them) and hands the jobs
+//! side the run request, where the script is written and the process
+//! spawned.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,9 +22,123 @@ use crate::lattice::plugin_host::types::{
     ArgValue, Args, ConfirmPayload, EchoLevel, Effect, Position, Range,
 };
 
-/// The plugin event carrying a [`RunRequest`] from the grammar seam to the
-/// events seam. Both ends are org; the host moves the bytes unread.
+/// The plugin event carrying a batch of [`RunRequest`]s to the jobs side of
+/// the events seam. Both ends are org; the host moves the bytes unread.
 pub(crate) const EV_RUN: &str = "org/babel-run";
+
+/// The plugin event carrying a [`PlanRequest`] from a babel key to the
+/// events seam.
+pub(crate) const EV_PLAN: &str = "org/babel-plan";
+
+/// What a babel key asks the events seam to do, over the buffer as it is
+/// when the plan runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PlanRequest {
+    pub(crate) buffer: u32,
+    /// The directory of the buffer's file, which only the key can read.
+    pub(crate) base: Option<String>,
+    pub(crate) what: Planned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Planned {
+    /// `C-c C-c`: the block on this line.
+    Block { line: u32 },
+    /// `:org-babel-execute-buffer`.
+    Buffer,
+    /// `:org-babel-execute-subtree`: the blocks under the headline above
+    /// this line.
+    Subtree { line: u32 },
+    /// The confirm's `y`: the blocks it named, by [`pack`]ed keys.
+    Confirmed { packed: String },
+    /// `:org-babel-remove-result`: the result of the block on this line.
+    RemoveResult { line: u32 },
+}
+
+/// Send `request` to the events seam. What the key returns: the plan's
+/// answer is posted from there.
+pub(crate) fn request_plan(request: &PlanRequest) -> Vec<Effect> {
+    match rmp_serde::to_vec(request) {
+        Ok(bytes) => {
+            host_services::emit_event(EV_PLAN, &bytes);
+            vec![Effect::None]
+        }
+        Err(e) => super::echo(EchoLevel::Error, format!("org: cannot plan the run: {e}")),
+    }
+}
+
+/// `on-event` for [`EV_PLAN`]: read the buffer, plan, and post the answer.
+pub(crate) fn on_plan(payload: &[u8]) {
+    let Ok(request) = rmp_serde::from_slice::<PlanRequest>(payload) else {
+        super::jobs::post(super::echo(
+            EchoLevel::Error,
+            "org: a babel request was unreadable",
+        ));
+        return;
+    };
+    // A buffer closed before the plan ran has nothing to run.
+    let Some(text) = host_services::buffer_text(request.buffer) else {
+        return;
+    };
+    let effects: Vec<Effect> = plan_request(&request, &text)
+        .into_iter()
+        .filter(|e| !matches!(e, Effect::None))
+        .collect();
+    if !effects.is_empty() {
+        super::jobs::post(effects);
+    }
+}
+
+/// What `request` comes to over `text`: the confirm, the echo saying why
+/// nothing runs, or (having started the run) its notes.
+fn plan_request(request: &PlanRequest, text: &str) -> Vec<Effect> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (buffer, base) = (request.buffer, request.base.as_deref());
+    match &request.what {
+        Planned::RemoveResult { line } => {
+            super::remove_result(buffer, &lines, text.ends_with('\n'), *line)
+        }
+        Planned::Block { line } => match super::block::src_block_at(&lines, *line) {
+            Some(block) => confirm_or_start(buffer, &Parsed::new(&lines), &[block], base),
+            None => super::echo(
+                EchoLevel::Info,
+                "org: the source block moved before it could run",
+            ),
+        },
+        Planned::Buffer => {
+            let doc = Parsed::new(&lines);
+            confirm_or_start(buffer, &doc, &doc.blocks, base)
+        }
+        Planned::Subtree { line } => {
+            let Some((first, end)) = super::block::subtree_at(&lines, *line) else {
+                return super::echo(EchoLevel::Info, "org: not under a headline");
+            };
+            let doc = Parsed::new(&lines);
+            let blocks: Vec<SrcBlock> = doc
+                .blocks
+                .iter()
+                .filter(|b| b.begin_line > first && b.end_line < end)
+                .cloned()
+                .collect();
+            confirm_or_start(buffer, &doc, &blocks, base)
+        }
+        Planned::Confirmed { packed } => {
+            let doc = Parsed::new(&lines);
+            // Found again by key: the user may have typed while the prompt
+            // was open, and what runs must be what the prompt named.
+            let Some(blocks) = unpack(&doc, packed).filter(|b| !b.is_empty()) else {
+                return super::echo(
+                    EchoLevel::Warn,
+                    "org: the blocks changed while the prompt was open — nothing ran",
+                );
+            };
+            match check(buffer, &doc, &blocks) {
+                Ok(checked) => start(buffer, &doc, &checked, base),
+                Err(e) => e,
+            }
+        }
+    }
+}
 
 /// Where a running block's claim lives: `babel/run/<buffer>/<key>`.
 pub(crate) const RUN_PREFIX: &str = "babel/run/";
@@ -54,7 +169,7 @@ pub(crate) struct RunRequest {
     /// The body as written; the `:var` prelude goes ahead of it at start,
     /// once every binding is known.
     pub(crate) body: String,
-    /// `#+NAME:`, which later blocks in the chain wait on (OB.12).
+    /// `#+NAME:`, which later blocks in the chain wait on.
     pub(crate) name: Option<String>,
     /// `:var`, in order: values, or the earlier block each waits on.
     pub(crate) vars: Vec<(String, Binding)>,
@@ -74,7 +189,7 @@ pub(crate) struct RunRequest {
     pub(crate) min_block: usize,
     /// `org.babel.max-output-lines`.
     pub(crate) max_lines: usize,
-    /// `:session` (OB.15): the session's name, `""` for the language's
+    /// `:session`: the session's name, `""` for the language's
     /// default one; `None` runs the block as a script.
     pub(crate) session: Option<String>,
     /// The language's `session-args`, `{driver}` filled in.
@@ -150,11 +265,11 @@ pub(crate) struct Plan {
     pub(crate) wrapper: Option<Wrapper>,
     /// `value` was asked for and cannot be had, so it runs as output.
     pub(crate) fell_back: bool,
-    /// `:var` (OB.11): values, or blocks earlier in the chain (OB.12).
+    /// `:var`: values, or blocks earlier in the chain.
     pub(crate) vars: Vec<(String, Binding)>,
-    /// The body as it runs: noweb-expanded when `:noweb` says so (OB.13).
+    /// The body as it runs: noweb-expanded when `:noweb` says so.
     pub(crate) body: String,
-    /// `:session` (OB.15) and the arguments that start it.
+    /// `:session` and the arguments that start it.
     pub(crate) session: Option<(String, Vec<String>)>,
 }
 
@@ -362,7 +477,7 @@ pub(crate) fn unpack(doc: &Parsed, packed: &str) -> Option<Vec<SrcBlock>> {
         .collect()
 }
 
-/// `blocks` with what they need run first (OB.12): a block a `:var` names
+/// `blocks` with what they need run first: a block a `:var` names
 /// that has no `#+RESULTS:`, or that is in this run anyway, runs before the
 /// block naming it, and each block runs once. A cycle over names refuses the
 /// whole run before anything starts.
@@ -543,7 +658,7 @@ pub(crate) fn start(
 }
 
 /// `:org-babel-cancel`: the events seam owns the jobs, so ask it.
-/// It ends the buffer's sessions too, idle ones included (OB.15): cancelling
+/// It ends the buffer's sessions too, idle ones included: cancelling
 /// is how a session is reset.
 pub(crate) fn cancel(buffer: u32) -> Vec<Effect> {
     let running = host_services::store_keys(&buffer_prefix(buffer)).len();

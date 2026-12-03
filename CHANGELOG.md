@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+- **Babel's keys no longer wait for the plan.** `C-c C-c` in a source
+  block, `C-c C-v b`, `C-c C-v s`, `C-c C-v k` and the confirm's `y` hand
+  the work to org's background side and return at once. The prompt, the
+  message or the edit appears a moment later, so typing never waits on a
+  large file. `C-c C-v t` follows in the next change.
+
 ### Fixed
 - **Running or tangling a file with many source blocks no longer stops org.**
   Planning read the whole file again for every block, so on

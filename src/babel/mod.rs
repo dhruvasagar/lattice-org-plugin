@@ -107,7 +107,7 @@ pub(crate) struct Language {
     pub(crate) args: Option<Vec<String>>,
     /// The script's extension. Absent means the language's name.
     pub(crate) ext: Option<String>,
-    /// How to start the interpreter as a `:session` (OB.15): its arguments,
+    /// How to start the interpreter as a `:session`: its arguments,
     /// where `{driver}` is the value wrapper's session driver. Absent means
     /// the language has no sessions, and `:session` is refused.
     pub(crate) session_args: Option<Vec<String>>,
@@ -289,9 +289,9 @@ pub(crate) fn register_events() {
             kinds: Some(vec![
                 EventKind::JobOutput,
                 EventKind::JobFinished,
-                // OB.10: a `:shebang` target is made executable once saved.
+                // A `:shebang` target is made executable once saved.
                 EventKind::DocumentSaved,
-                // OB.15: a buffer's sessions end with it.
+                // A buffer's sessions end with it.
                 EventKind::DocumentClosed,
             ]),
             path_globs: None,
@@ -359,22 +359,22 @@ pub(crate) fn apply_action(
 ) -> Result<Vec<Effect>, String> {
     match callback {
         EXECUTE_SRC_BLOCK => {
-            // One crossing for the whole buffer: the header merge reads
-            // `#+PROPERTY:` lines and drawers anywhere above the block.
-            let text = run::whole_text(doc);
-            let lines: Vec<&str> = text.lines().collect();
             // Outside a src block this key is org's (a checkbox, a
             // headline's tags, a table): decline, and the layer below
-            // answers as if babel's were not there.
-            let Some(block) = block::src_block_at(&lines, ctx.cursor.line) else {
+            // answers as if babel's were not there. Read a line at a time,
+            // bounded by the nearest headline: the key must not cost the
+            // size of the file.
+            let line = |n: u32| doc.line(n);
+            if block::src_bounds_at(&line, doc.line_count(), ctx.cursor.line).is_none() {
                 return Ok(vec![Effect::Declined]);
-            };
-            Ok(run::confirm_or_start(
-                ctx.buffer_id,
-                &block::Parsed::new(&lines),
-                &[block],
-                run::base_dir(doc).as_deref(),
-            ))
+            }
+            Ok(run::request_plan(&run::PlanRequest {
+                buffer: ctx.buffer_id,
+                base: run::base_dir(doc),
+                what: run::Planned::Block {
+                    line: ctx.cursor.line,
+                },
+            }))
         }
         RUN_CONFIRMED => {
             let packed = match &ctx.args {
@@ -385,26 +385,11 @@ pub(crate) fn apply_action(
                 Args::String(s) => s.clone(),
                 _ => String::new(),
             };
-            let text = run::whole_text(doc);
-            let lines: Vec<&str> = text.lines().collect();
-            let parsed = block::Parsed::new(&lines);
-            // Found again by key: the user may have typed while the prompt
-            // was open, and what runs must be what the prompt named.
-            let Some(blocks) = run::unpack(&parsed, &packed).filter(|b| !b.is_empty()) else {
-                return Ok(echo(
-                    EchoLevel::Warn,
-                    "org: the blocks changed while the prompt was open — nothing ran",
-                ));
-            };
-            match run::check(ctx.buffer_id, &parsed, &blocks) {
-                Ok(checked) => Ok(run::start(
-                    ctx.buffer_id,
-                    &parsed,
-                    &checked,
-                    run::base_dir(doc).as_deref(),
-                )),
-                Err(e) => Ok(e),
-            }
+            Ok(run::request_plan(&run::PlanRequest {
+                buffer: ctx.buffer_id,
+                base: run::base_dir(doc),
+                what: run::Planned::Confirmed { packed },
+            }))
         }
         other => Err(format!("org: unknown babel action callback {other}")),
     }
@@ -451,50 +436,29 @@ pub(crate) fn apply_ex_command(
             },
         )]);
     }
-    let text = run::whole_text(doc);
-    let lines: Vec<&str> = text.lines().collect();
-    let base = run::base_dir(doc);
+    let plan = |what| {
+        Ok(run::request_plan(&run::PlanRequest {
+            buffer: ctx.buffer_id,
+            base: run::base_dir(doc),
+            what,
+        }))
+    };
+    let line = ctx.cursor.line;
     match callback {
-        EXECUTE_BUFFER => {
-            let parsed = block::Parsed::new(&lines);
-            Ok(run::confirm_or_start(
-                ctx.buffer_id,
-                &parsed,
-                &parsed.blocks,
-                base.as_deref(),
+        EXECUTE_BUFFER => plan(run::Planned::Buffer),
+        EXECUTE_SUBTREE => plan(run::Planned::Subtree { line }),
+        REMOVE_RESULT => plan(run::Planned::RemoveResult { line }),
+        TANGLE => {
+            let text = run::whole_text(doc);
+            let lines: Vec<&str> = text.lines().collect();
+            Ok(tangle::tangle(
+                &block::Parsed::new(&lines),
+                doc.path().as_deref(),
+                // A bad languages table costs `:tangle yes` its configured
+                // extensions, not the tangle: babel's own names still apply.
+                &languages().unwrap_or_default(),
             ))
         }
-        EXECUTE_SUBTREE => {
-            let Some((first, end)) = block::subtree_at(&lines, ctx.cursor.line) else {
-                return Ok(echo(EchoLevel::Info, "org: not under a headline"));
-            };
-            let parsed = block::Parsed::new(&lines);
-            let blocks: Vec<_> = parsed
-                .blocks
-                .iter()
-                .filter(|b| b.begin_line > first && b.end_line < end)
-                .cloned()
-                .collect();
-            Ok(run::confirm_or_start(
-                ctx.buffer_id,
-                &parsed,
-                &blocks,
-                base.as_deref(),
-            ))
-        }
-        TANGLE => Ok(tangle::tangle(
-            &block::Parsed::new(&lines),
-            doc.path().as_deref(),
-            // A bad languages table costs `:tangle yes` its configured
-            // extensions, not the tangle: babel's own names still apply.
-            &languages().unwrap_or_default(),
-        )),
-        REMOVE_RESULT => Ok(remove_result(
-            ctx.buffer_id,
-            &lines,
-            text.ends_with('\n'),
-            ctx.cursor.line,
-        )),
         other => Err(format!("org: unknown babel ex-command callback {other}")),
     }
 }
@@ -502,7 +466,12 @@ pub(crate) fn apply_ex_command(
 /// `:org-babel-remove-result`: delete the block's `#+RESULTS:` and the blank
 /// lines between it and the block, so running a block and removing its
 /// result leaves the file as it was.
-fn remove_result(buffer: u32, lines: &[&str], ends_with_newline: bool, at: u32) -> Vec<Effect> {
+pub(crate) fn remove_result(
+    buffer: u32,
+    lines: &[&str],
+    ends_with_newline: bool,
+    at: u32,
+) -> Vec<Effect> {
     let Some(block) = block::src_block_at(lines, at) else {
         return echo(EchoLevel::Info, "org: not in a source block");
     };

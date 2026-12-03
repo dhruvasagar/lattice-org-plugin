@@ -343,9 +343,8 @@ impl Planning {
 
     /// The question asked before the runs start.
     pub(crate) fn prompt(&self) -> String {
-        let chosen: Vec<(&SrcBlock, Language)> =
-            self.chosen.iter().map(|(b, l)| (b, l.clone())).collect();
-        format!("Export runs {}? (y/n)", crate::babel::run::tally(&chosen))
+        let chosen = self.chosen.iter().map(|(b, _)| b);
+        format!("Export runs {}? (y/n)", crate::babel::run::tally(chosen))
     }
 }
 

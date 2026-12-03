@@ -111,7 +111,7 @@ fn log(line: String) {
 pub(crate) fn submit(request: RunRequest, rest: Vec<RunRequest>, vars: &[(String, Value)]) {
     let Some(name) = request.session.clone() else {
         let why = format!("org: the {} is not a session block", request.label);
-        return jobs::not_started(&request, &rest, why);
+        return jobs::not_started(request, rest, why);
     };
     let key = Key {
         buffer: request.buffer,
@@ -121,13 +121,13 @@ pub(crate) fn submit(request: RunRequest, rest: Vec<RunRequest>, vars: &[(String
     // `plan` refused a session without a wrapper; this is that rule held.
     let Some(wrapper) = request.wrapper else {
         let why = format!("org: the {} has no value wrapper to drive it", key.label());
-        return jobs::not_started(&request, &rest, why);
+        return jobs::not_started(request, rest, why);
     };
     let uuid = match host_services::new_uuid() {
         Ok(u) => u,
         Err(e) => {
             let why = format!("org: cannot start the {}: {e}", request.label);
-            return jobs::not_started(&request, &rest, why);
+            return jobs::not_started(request, rest, why);
         }
     };
     let end = format!("org-babel-end-{uuid}");
@@ -141,7 +141,7 @@ pub(crate) fn submit(request: RunRequest, rest: Vec<RunRequest>, vars: &[(String
         Some(job) => job,
         None => match start(&key, &request) {
             Ok(job) => job,
-            Err(why) => return jobs::not_started(&request, &rest, why),
+            Err(why) => return jobs::not_started(request, rest, why),
         },
     };
     SESSIONS.with(|s| {
@@ -262,7 +262,7 @@ fn finished(r: Running) -> Finished {
 /// by why it ended, and its queued blocks did not run. `Some` hands back an
 /// outcome that is not a session's, for the caller.
 pub(crate) fn on_finished(job: u64, outcome: Result<(), String>) -> Option<Result<(), String>> {
-    let Some(session) = SESSIONS.with(|s| s.borrow_mut().remove(&job)) else {
+    let Some(mut session) = SESSIONS.with(|s| s.borrow_mut().remove(&job)) else {
         return Some(outcome);
     };
     let _ = host_services::store_delete(&session.key.record());
@@ -282,13 +282,13 @@ pub(crate) fn on_finished(job: u64, outcome: Result<(), String>) -> Option<Resul
         }
     ));
     let mut effects = Vec::new();
-    for b in &session.queue {
-        jobs::release(std::slice::from_ref(&b.request));
-        jobs::release(&b.rest);
+    for b in std::mem::take(&mut session.queue) {
         effects.push(echo(
             EchoLevel::Warn,
             format!("org: the {} did not run — {why}", b.request.label),
         ));
+        jobs::release(vec![b.request]);
+        jobs::release(b.rest);
     }
     if !effects.is_empty() {
         host_services::refresh_decorations();
@@ -306,6 +306,25 @@ pub(crate) fn on_finished(job: u64, outcome: Result<(), String>) -> Option<Resul
     None
 }
 
+/// How many blocks `buffer`'s sessions hold: running, queued, and to
+/// follow either.
+pub(crate) fn in_flight(buffer: u32) -> usize {
+    SESSIONS.with(|s| {
+        s.borrow()
+            .values()
+            .filter(|session| session.key.buffer == buffer)
+            .map(|session| {
+                let current = session
+                    .current
+                    .as_ref()
+                    .map_or(0, |r| 1 + r.block.rest.len());
+                let queued: usize = session.queue.iter().map(|b| 1 + b.rest.len()).sum();
+                current + queued
+            })
+            .sum()
+    })
+}
+
 /// End `buffer`'s sessions, for `why`: what is queued does not run, and what
 /// was to follow the running block does not either. Each reports through its
 /// `job-finished`.
@@ -317,12 +336,11 @@ pub(crate) fn end_all(buffer: u32, why: Ending) {
             .map(|(id, session)| {
                 session.ending = Some(why);
                 for b in session.queue.drain(..) {
-                    jobs::release(std::slice::from_ref(&b.request));
-                    jobs::release(&b.rest);
+                    jobs::release(vec![b.request]);
+                    jobs::release(b.rest);
                 }
                 if let Some(r) = session.current.as_mut() {
-                    jobs::release(&r.block.rest);
-                    r.block.rest.clear();
+                    jobs::release(std::mem::take(&mut r.block.rest));
                 }
                 *id
             })

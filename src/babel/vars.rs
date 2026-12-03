@@ -181,7 +181,7 @@ pub(crate) fn value_of_result(body: &[&str]) -> Value {
         body.get(1..body.len().saturating_sub(1))
             .unwrap_or_default()
             .iter()
-            .map(|l| unescape(l))
+            .map(|l| unescape(l).into_owned())
             .collect()
     } else {
         body.iter()

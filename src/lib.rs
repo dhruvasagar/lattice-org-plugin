@@ -2433,8 +2433,9 @@ impl Guest for Component {
                 publish_clock_segment();
             }
             // Babel: a key's plan request, then the run the plan starts.
-            babel::run::EV_PLAN => babel::run::on_plan(&p.payload),
-            babel::run::EV_RUN => babel::jobs::on_run(&p.payload),
+            babel::run::EV_PLAN => babel::planner::on_plan(&p.payload),
+            babel::planner::EV_PLAN_STEP => babel::planner::on_step(&p.payload),
+            babel::jobs::EV_RELEASE => babel::jobs::on_release(),
             babel::run::EV_CANCEL => babel::jobs::on_cancel(&p.payload),
             export::pipeline::EV_REQUESTED => export::pipeline::on_requested(&p.payload),
             export::pipeline::EV_STEP => export::pipeline::on_step(&p.payload),

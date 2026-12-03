@@ -117,6 +117,11 @@ impl HeaderArgs {
         }
     }
 
+    /// Whether no argument was given at all.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// The words given for `key`, if it was given.
     pub(crate) fn get(&self, key: &str) -> Option<&[String]> {
         // The LAST entry: for `var` that is one of several, which `all`

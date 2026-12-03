@@ -1074,6 +1074,191 @@ async fn fifty_blocks_plan_and_run_without_running_out_of_fuel() {
     assert!(t.contains("#+RESULTS: b49\n: 49\n"), "{t}");
 }
 
+/// A file of `blocks` named sh blocks, `prose` lines before each, under a
+/// headline every ten blocks whose drawer adds to what a `#+PROPERTY:`
+/// sets: every block's plan reads its inherited header arguments.
+fn large_doc(blocks: usize, prose: usize) -> String {
+    let mut doc = String::from("#+PROPERTY: header-args:sh :noweb yes\n");
+    for i in 0..blocks {
+        if i % 10 == 0 {
+            doc.push_str(&format!(
+                "* Part {i}\n:PROPERTIES:\n:header-args+: :results output\n:END:\n"
+            ));
+        }
+        for j in 0..prose {
+            doc.push_str(&format!(
+                "Prose line {j} about block {i}, long enough to be a line.\n"
+            ));
+        }
+        doc.push_str(&format!(
+            "#+NAME: b{i}\n#+begin_src sh\necho {i}\n#+end_src\n\n"
+        ));
+    }
+    doc
+}
+
+/// A 20,000-line file of 1,000 blocks plans. Read and planned in one
+/// events-seam call this ran out of fuel; in steps, no step comes near it.
+/// The confirm naming every block is the proof the whole plan ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twenty_thousand_line_file_plans_in_steps() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = large_doc(1_000, 15);
+    assert!(doc.lines().count() >= 20_000, "{}", doc.lines().count());
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "true");
+    ex(&mut editor, "org-babel-execute-buffer");
+    let confirm = confirm_raised(&mut editor).await;
+    assert_eq!(confirm, "Run 1000 blocks (sh ×1000)? (y/n)");
+}
+
+/// A file one events call cannot even split into lines: splitting costs
+/// about 11 fuel a byte, so past 9 MB the split alone is more than the
+/// call's 100M. 12 MB: 240,000 lines and 4,000 blocks, planned in steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_too_large_to_read_in_one_call_plans_in_steps() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = large_doc(4_000, 55);
+    assert!(doc.len() > 12_000_000, "{} bytes", doc.len());
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "true");
+    ex(&mut editor, "org-babel-execute-buffer");
+    let confirm = confirm_raised(&mut editor).await;
+    assert_eq!(confirm, "Run 4000 blocks (sh ×4000)? (y/n)");
+}
+
+/// The `y` plans again, in steps, from the blocks the confirm named, and
+/// starts them. Every block is claimed before the first runs, and they run
+/// in order, so the last one carries the running sign while the first are
+/// finishing. The cancel then stops the run and clears every sign.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_yes_to_a_large_file_starts_its_run() {
+    yes_starts_every_block(large_doc(1_000, 15), 1_000).await;
+}
+
+/// 20,000 blocks: handing the run over serialized, or letting go of its
+/// claims on the cancel, was more than one call's fuel. Every block is the
+/// same, so each is a twin of 19,999 others, which a key tells apart.
+/// `:results none`, so no result is written: writing one reads every block
+/// of the file in one call (not yet stepped), and the test is of the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twenty_thousand_block_run_starts() {
+    let doc = format!(
+        "#+PROPERTY: header-args :results none\n{}",
+        "#+begin_src sh\necho\n#+end_src\n".repeat(20_000)
+    );
+    yes_starts_every_block(doc, 20_000).await;
+}
+
+/// Two plans of one buffer, side by side: the second to claim finds the
+/// first's blocks running and runs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_run_of_the_same_blocks_is_refused() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = "#+begin_src sh\nsleep 30\n#+end_src\n".repeat(500);
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "false");
+    ex(&mut editor, "org-babel-execute-buffer");
+    ex(&mut editor, "org-babel-execute-buffer");
+    let echo = echoed(&mut editor, "already running").await;
+    assert_eq!(
+        echo,
+        "org: the sh block is already running — :org-babel-cancel stops it"
+    );
+    // The first run holds every block: the cancel stops all 500.
+    ex(&mut editor, "org-babel-cancel");
+    assert_eq!(
+        echoed(&mut editor, "org: cancelling").await,
+        "org: cancelling 500 blocks"
+    );
+    settle_signs(&mut editor, &[]).await;
+}
+
+async fn yes_starts_every_block(doc: String, blocks: usize) {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "true");
+    ex(&mut editor, "org-babel-execute-buffer");
+    confirm_raised(&mut editor).await;
+    answer_yes(&mut editor);
+    // Read from the buffer each time: a finished block's result moves the
+    // blocks below it.
+    let begins = |editor: &Editor| -> Vec<u32> {
+        text(editor)
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("#+begin_src"))
+            .map(|(i, _)| i as u32)
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    editor.run_tick_pending();
+    loop {
+        let signs = signed_lines(&editor).await;
+        let begins = begins(&editor);
+        assert_eq!(begins.len(), blocks);
+        if signs.contains(begins.last().unwrap()) {
+            assert!(signs.iter().all(|l| begins.contains(l)), "{signs:?}");
+            break;
+        }
+        let landed = editor.async_landed.clone();
+        let woke = tokio::time::timeout_at(deadline, landed.notified()).await;
+        assert!(woke.is_ok(), "no run started; the signs are {signs:?}");
+        editor.run_tick_pending();
+    }
+    ex(&mut editor, "org-babel-cancel");
+    // The first blocks may have finished: the cancel stops the rest.
+    let echo = echoed(&mut editor, "org: cancelling").await;
+    let stopped: usize = echo
+        .trim_start_matches("org: cancelling ")
+        .trim_end_matches(" blocks")
+        .parse()
+        .unwrap_or_else(|_| panic!("{echo}"));
+    assert!(stopped > 0 && stopped <= blocks, "{echo}");
+    settle_signs(&mut editor, &[]).await;
+}
+
+/// The subtree's bounds are searched for in steps: here the one headline is
+/// 60,000 lines above the cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subtree_of_a_large_file_plans_in_steps() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let mut doc = String::from("* All\n");
+    for i in 0..1_000 {
+        for j in 0..60 {
+            doc.push_str(&format!("Prose line {j} about block {i}.\n"));
+        }
+        doc.push_str(&format!("#+begin_src sh\necho {i}\n#+end_src\n"));
+    }
+    doc.push_str("the end\n");
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "true");
+    goto_line(&mut editor, doc.lines().count() as u32 - 1);
+    press(&mut editor, "<C-c><C-v>s");
+    let confirm = confirm_raised(&mut editor).await;
+    assert_eq!(confirm, "Run 1000 blocks (sh ×1000)? (y/n)");
+}
+
+/// `C-c C-c` at the end of a 12 MB file finds its block from the read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_at_the_end_of_a_large_file_plans_in_steps() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = large_doc(4_000, 55);
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "true");
+    let body = doc.lines().position(|l| l == "echo 3999").unwrap();
+    goto_line(&mut editor, body as u32);
+    press(&mut editor, "<C-c><C-c>");
+    let confirm = confirm_raised(&mut editor).await;
+    assert_eq!(confirm, "Run sh block \"b3999\"? (y/n)");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn execute_subtree_runs_only_its_blocks() {
     require_component!();
@@ -1102,8 +1287,8 @@ async fn cancel_kills_a_never_ending_block() {
     settle_signs(&mut editor, &[1]).await;
     ex(&mut editor, "org-babel-cancel");
     assert_eq!(
-        last_echo(&editor).as_deref(),
-        Some("org: cancelling 1 block")
+        echoed(&mut editor, "org: cancelling").await,
+        "org: cancelling 1 block"
     );
     settle(&mut editor, |e| {
         last_echo(e).as_deref() == Some("org: the sh block was cancelled")
@@ -1117,8 +1302,8 @@ async fn cancel_kills_a_never_ending_block() {
     assert!(signed_lines(&editor).await.is_empty(), "the sign is gone");
     ex(&mut editor, "org-babel-cancel");
     assert_eq!(
-        last_echo(&editor).as_deref(),
-        Some("org: no source block is running here")
+        echoed(&mut editor, "running here").await,
+        "org: no source block is running here"
     );
 }
 
@@ -1135,6 +1320,72 @@ async fn remove_result_deletes_exactly_the_results() {
     settle(&mut editor, |e| text(e) == bare).await;
     ex(&mut editor, "org-babel-remove-result");
     echoed(&mut editor, "org: this block has no result").await;
+}
+
+/// A result longer than the key's first look past its block is removed
+/// whole: the key reads on until the result ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_result_takes_a_long_result_whole() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let block = "#+begin_src sh\necho\n#+end_src\n";
+    let doc = format!("{block}\n#+RESULTS:\n{}after\n", ": x\n".repeat(300));
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    goto_line(&mut editor, 1);
+    ex(&mut editor, "org-babel-remove-result");
+    let want = format!("{block}after\n");
+    settle(&mut editor, |e| text(e) == want).await;
+}
+
+/// A result longer than the most the key reads is still removed whole: the
+/// events seam reads the file and finds where it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_result_takes_a_result_longer_than_the_key_reads() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let block = "#+begin_src sh\necho\n#+end_src\n";
+    let doc = format!("{block}\n#+RESULTS:\n{}after\n", ": x\n".repeat(9_000));
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    goto_line(&mut editor, 1);
+    ex(&mut editor, "org-babel-remove-result");
+    let want = format!("{block}after\n");
+    settle(&mut editor, |e| text(e) == want).await;
+}
+
+/// A named block's result away from it (`#+RESULTS: <name>`, which emacs
+/// finds anywhere in the buffer) is found and removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_result_finds_a_named_result_away_from_its_block() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = "#+NAME: far\n#+begin_src sh\necho hi\n#+end_src\n\n* Elsewhere\n#+RESULTS: far\n: hi\n\ntail\n";
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), doc, &[("sh", "sh")]).await;
+    goto_line(&mut editor, 2);
+    ex(&mut editor, "org-babel-remove-result");
+    settle(&mut editor, |e| {
+        text(e) == "#+NAME: far\n#+begin_src sh\necho hi\n#+end_src\n\n* Elsewhere\n\ntail\n"
+    })
+    .await;
+}
+
+/// In a file too large to search in one call, a result away from its block
+/// is left where it is, and the key says why rather than trying.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_result_in_a_very_large_file_is_left_with_a_reason() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let mut doc = String::from(
+        "#+NAME: far\n#+begin_src sh\necho hi\n#+end_src\n\n* Elsewhere\n#+RESULTS: far\n: hi\n",
+    );
+    for j in 0..60_000 {
+        doc.push_str(&format!("Prose line {j}.\n"));
+    }
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    goto_line(&mut editor, 2);
+    ex(&mut editor, "org-babel-remove-result");
+    let said = echoed(&mut editor, "too large").await;
+    assert!(said.contains("\"far\""), "{said}");
+    assert_eq!(text(&editor), doc);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1982,7 +2233,10 @@ async fn state_persists_between_blocks_in_a_session() {
 
     // Cancelling with nothing running ends the session: the reset.
     ex(&mut editor, "org-babel-cancel");
-    assert_eq!(last_echo(&editor).as_deref(), Some("org: ending 1 session"));
+    assert_eq!(
+        echoed(&mut editor, "org: ending").await,
+        "org: ending 1 session"
+    );
     let fresh = base.path().display().to_string();
     let want = format!(": x is  in {fresh}");
     run_at(&mut editor, "echo \"x is", move |e| text(e).contains(&want)).await;
@@ -2047,8 +2301,8 @@ async fn a_block_that_never_prints_the_sentinel_can_be_cancelled() {
     settle_signs(&mut editor, &[0]).await;
     ex(&mut editor, "org-babel-cancel");
     assert_eq!(
-        last_echo(&editor).as_deref(),
-        Some("org: cancelling 1 block and ending 1 session")
+        echoed(&mut editor, "org: cancelling").await,
+        "org: cancelling 1 block and ending 1 session"
     );
     settle(&mut editor, |e| {
         last_echo(e).as_deref() == Some("org: the sh block was cancelled")

@@ -12,6 +12,7 @@ pub(crate) mod block;
 pub(crate) mod header_args;
 pub(crate) mod jobs;
 mod noweb;
+pub(crate) mod planner;
 pub(crate) mod results;
 pub(crate) mod run;
 mod session;
@@ -447,7 +448,7 @@ pub(crate) fn apply_ex_command(
     match callback {
         EXECUTE_BUFFER => plan(run::Planned::Buffer),
         EXECUTE_SUBTREE => plan(run::Planned::Subtree { line }),
-        REMOVE_RESULT => plan(run::Planned::RemoveResult { line }),
+        REMOVE_RESULT => Ok(remove_on_key(ctx.buffer_id, doc, line)),
         TANGLE => {
             let text = run::whole_text(doc);
             let lines: Vec<&str> = text.lines().collect();
@@ -461,6 +462,140 @@ pub(crate) fn apply_ex_command(
         }
         other => Err(format!("org: unknown babel ex-command callback {other}")),
     }
+}
+
+/// The most lines the key reads around a block for its result before
+/// handing the search on, and the first read's margin past the block.
+const NEAR_LINES: u32 = 8_192;
+const NEAR_MARGIN: u32 = 64;
+
+/// The largest file the events seam searches for a result the key cannot
+/// see, in one call. Splitting and scanning cost about 12 fuel a byte and
+/// 750 a line (measured), and the two add up: at both bounds, 25M and 19M,
+/// the call stays under half the events budget.
+const FAR_LINES: u32 = 25_000;
+const FAR_BYTES: u64 = 2 << 20;
+
+/// `:org-babel-remove-result` on the key.
+///
+/// The result is almost always right under its block, where running the
+/// block put it, so the key reads the block and what follows it, a window at
+/// a time, and the edit is made to exactly the text the user sees. Only a
+/// named block whose result is elsewhere in the file (`#+RESULTS: <name>`,
+/// which emacs finds anywhere) needs the whole file; that search goes to the
+/// events seam, for a file it can read in one call.
+fn remove_on_key(buffer: u32, doc: &Document, at: u32) -> Vec<Effect> {
+    let count = doc.line_count();
+    let line = |n: u32| doc.line(n);
+    let Some(bounds) = block::src_bounds_at(&line, count, at) else {
+        return echo(EchoLevel::Info, "org: not in a source block");
+    };
+    // From its affiliated keywords (`#+NAME:`, `#+HEADER:`), which say
+    // whose result is whose.
+    let mut first = bounds.begin_line;
+    while first > 0
+        && doc.line(first - 1).is_some_and(|l| {
+            ["name", "header", "headers"]
+                .iter()
+                .any(|k| block::keyword_value(&l, k).is_some())
+        })
+    {
+        first -= 1;
+    }
+    let mut span = bounds.end_line - first + 1 + NEAR_MARGIN;
+    loop {
+        let last = first.saturating_add(span).min(count);
+        let to_eof = last == count;
+        let text = text_between(doc, first, last, to_eof);
+        let lines: Vec<&str> = text.lines().collect();
+        let local = at - first;
+        let Some(b) = block::src_block_at(&lines, local) else {
+            return echo(EchoLevel::Info, "org: not in a source block");
+        };
+        let after = (b.end_line as usize + 1..lines.len()).find(|&i| !lines[i].trim().is_empty());
+        let under = b
+            .results
+            .as_ref()
+            .filter(|r| Some(r.keyword_line as usize) == after);
+        let grow = !to_eof
+            && match under {
+                // Its extent may run past what was read.
+                Some(r) => {
+                    r.end_line as usize + 1 >= lines.len()
+                        || (r.end_line == r.keyword_line
+                            && lines
+                                .get(r.keyword_line as usize + 1)
+                                .is_some_and(|l| block::opens_block(l)))
+                }
+                // Only blank lines were read past it.
+                None => after.is_none(),
+            };
+        if grow && span < NEAR_LINES {
+            span *= 2;
+            continue;
+        }
+        if under.is_some() && !grow {
+            let ends_with_newline = !to_eof || text.ends_with('\n');
+            let mut effects = remove_result(buffer, &lines, ends_with_newline, local);
+            for e in &mut effects {
+                if let Effect::ApplyEdit(p) = e {
+                    p.edit.range.start.line += first;
+                    p.edit.range.end.line += first;
+                }
+            }
+            return effects;
+        }
+        // The result is somewhere the key did not read: past the most it
+        // reads, or (a named block's) away from the block.
+        let missing = match (&b.name, grow) {
+            (_, true) => format!(
+                "the result of the {} runs past the {NEAR_LINES} lines the key reads",
+                run::label(&b)
+            ),
+            (Some(name), false) => format!("the result of \"{name}\" is not under it"),
+            (None, false) => return echo(EchoLevel::Info, "org: this block has no result"),
+        };
+        if count > FAR_LINES || doc.byte_len() > FAR_BYTES {
+            return echo(
+                EchoLevel::Info,
+                format!(
+                    "org: {missing}, and this file is too large ({count} lines) to search for \
+                     it — delete it by hand"
+                ),
+            );
+        }
+        return run::request_plan(&run::PlanRequest {
+            buffer,
+            base: None,
+            what: run::Planned::RemoveResult { line: at },
+        });
+    }
+}
+
+/// Lines `first` up to `last` of `doc`, as one string: through the end of
+/// the buffer when `to_eof`, so whether it ends in a newline is the
+/// buffer's.
+fn text_between(doc: &Document, first: u32, last: u32, to_eof: bool) -> String {
+    let end = if to_eof {
+        let end_line = last.saturating_sub(1);
+        Position {
+            line: end_line,
+            byte: doc.line(end_line).map_or(0, |l| l.len() as u32),
+        }
+    } else {
+        Position {
+            line: last,
+            byte: 0,
+        }
+    };
+    doc.get_text_range(Range {
+        start: Position {
+            line: first,
+            byte: 0,
+        },
+        end,
+    })
+    .unwrap_or_default()
 }
 
 /// `:org-babel-remove-result`: delete the block's `#+RESULTS:` and the blank

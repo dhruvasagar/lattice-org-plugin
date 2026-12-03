@@ -4,10 +4,15 @@
 
 ### Changed
 - **Babel's keys no longer wait for the plan.** `C-c C-c` in a source
-  block, `C-c C-v b`, `C-c C-v s`, `C-c C-v k` and the confirm's `y` hand
-  the work to org's background side and return at once. The prompt, the
-  message or the edit appears a moment later, so typing never waits on a
-  large file. `C-c C-v t` follows in the next change.
+  block, `C-c C-v b`, `C-c C-v s` and the confirm's `y` hand the work to
+  org's background side and return at once. The prompt or the message
+  appears a moment later, so typing never waits on a large file. `C-c C-v
+  k` reads only the block and its result, so it stays on the key and its
+  edit is made to exactly the text on screen; a named block's result kept
+  elsewhere in the file is searched for in the background, as is a result
+  longer than the 8,192 lines the key reads. `:org-babel-cancel` stops
+  the runs in the background too, and says what it stopped a moment
+  later. `C-c C-v t` follows in the next change.
 
 ### Fixed
 - **Running or tangling a file with many source blocks no longer stops org.**
@@ -16,7 +21,16 @@
   dozen blocks used up org's allowance for one key, and every org key then
   answered *plugin quarantined* until `:plugin-reload org`. Planning now
   reads the file once: about 3.5 µs per block however large the file, down
-  from 88 µs per block at 50 blocks and 1.8 ms per block at 1,000.
+  from 88 µs per block at 50 blocks and 1.8 ms per block at 1,000. It is
+  done in the background a bounded piece at a time, so a file of any size
+  plans: a 12 MB file of 4,000 blocks is tested.
+- **Large runs start, and cancel.** A run of 10,000 blocks stopped org's
+  background side as it started, and `:org-babel-cancel` on a run of
+  20,000 did nothing, leaving every block's running sign up. A run's
+  blocks are now claimed, and let go of, a few hundred at a time; a run
+  of 20,000 blocks is tested to start and to cancel. Writing a result
+  into a file of several thousand blocks still stops it; that is the next
+  change.
 - **`org-capture-menu`'s arguments in the README** are the group's key and,
   optionally, the file to capture into. The README listed an internal marker
   first, and a plugin passing it got *no capture group `capture-group`*.

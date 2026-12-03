@@ -126,42 +126,108 @@ pub(crate) fn sweep() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    for key in host_services::store_keys(RUN_PREFIX)
-        .into_iter()
-        .chain(host_services::store_keys(super::session::SESSION_PREFIX))
-    {
+    // Sessions are few; claims may be thousands, so they go in steps.
+    for key in host_services::store_keys(super::session::SESSION_PREFIX) {
         let _ = host_services::store_delete(&key);
+    }
+    let keys = host_services::store_keys(RUN_PREFIX);
+    let_go(|q| q.keys.extend(keys));
+}
+
+/// The plugin event that deletes queued claims, [`RELEASE_STEP`] at a time.
+pub(crate) const EV_RELEASE: &str = "org/babel-release";
+
+/// How many claims a step deletes. Each is a store write, which costs fuel
+/// and time: a cancelled run of 20,000 blocks let go of in one call is more
+/// than the call's fuel.
+const RELEASE_STEP: usize = 200;
+
+/// The claims waiting to be deleted: the runs whose claims they are, moved
+/// here whole, and the store keys of claims no run holds (a load's sweep).
+/// The keys of runs are made as they are deleted, so letting go of a run
+/// costs nothing per block until its step.
+#[derive(Default)]
+struct Releasing {
+    runs: Vec<RunRequest>,
+    keys: Vec<String>,
+}
+
+thread_local! {
+    static RELEASING: RefCell<Releasing> = RefCell::new(Releasing::default());
+}
+
+/// Queue claims for deletion, and start the steps if none are under way.
+fn let_go(add: impl FnOnce(&mut Releasing)) {
+    let start = RELEASING.with(|q| {
+        let mut q = q.borrow_mut();
+        let idle = q.runs.is_empty() && q.keys.is_empty();
+        add(&mut q);
+        idle && !(q.runs.is_empty() && q.keys.is_empty())
+    });
+    if start {
+        host_services::emit_event(EV_RELEASE, &[]);
     }
 }
 
-/// A run request from the grammar seam: a batch, run in order.
-pub(crate) fn on_run(payload: &[u8]) {
-    let Ok(batch) = rmp_serde::from_slice::<Vec<RunRequest>>(payload) else {
-        return;
-    };
-    start_next(batch);
+/// Whether claims are waiting to be deleted. A plan neither checks for
+/// running blocks nor claims until none are: a claim waiting here still
+/// reads as running, and a queued delete could take a claim made after it.
+pub(crate) fn releasing() -> bool {
+    RELEASING.with(|q| {
+        let q = q.borrow();
+        !(q.runs.is_empty() && q.keys.is_empty())
+    })
+}
+
+/// `on-event` for [`EV_RELEASE`]: delete the next claims, and the signs go
+/// with the last.
+pub(crate) fn on_release() {
+    let more = RELEASING.with(|q| {
+        let mut q = q.borrow_mut();
+        for _ in 0..RELEASE_STEP {
+            let key = match q.runs.pop() {
+                Some(r) => claim_key(r.buffer, &r.key),
+                None => match q.keys.pop() {
+                    Some(k) => k,
+                    None => break,
+                },
+            };
+            let _ = host_services::store_delete(&key);
+        }
+        !(q.runs.is_empty() && q.keys.is_empty())
+    });
+    if more {
+        host_services::emit_event(EV_RELEASE, &[]);
+    } else {
+        host_services::refresh_decorations();
+        // A refresh only marks the signs stale; a post is what wakes the
+        // editor to draw them, with no key pressed.
+        post(Vec::new());
+    }
 }
 
 /// `request` could not start, and so `rest`, which was to follow it, does
 /// not either: their claims go, and the echo says why.
-pub(crate) fn not_started(request: &RunRequest, rest: &[RunRequest], text: String) {
-    release(std::slice::from_ref(request));
+pub(crate) fn not_started(request: RunRequest, rest: Vec<RunRequest>, text: String) {
+    release(vec![request]);
     release(rest);
-    host_services::refresh_decorations();
     post(vec![echo(EchoLevel::Error, text)]);
 }
 
-/// Forget the claims of runs that will not start now. An export's run took
+/// Forget the claims of runs that will not start now, in steps (see
+/// [`releasing`]), and their signs go with the last. An export's run took
 /// no claim; its export hears that the block will not run.
-pub(crate) fn release(runs: &[RunRequest]) {
-    for r in runs {
-        match r.export {
-            Some(run) => crate::export::pipeline::on_block(run, Settled::Not),
-            None => {
-                let _ = host_services::store_delete(&claim_key(r.buffer, &r.key));
+pub(crate) fn release(mut runs: Vec<RunRequest>) {
+    if runs.iter().any(|r| r.export.is_some()) {
+        runs.retain(|r| match r.export {
+            Some(run) => {
+                crate::export::pipeline::on_block(run, Settled::Not);
+                false
             }
-        }
+            None => true,
+        });
     }
+    let_go(|q| q.runs.append(&mut runs));
 }
 
 /// `:org-export-cancel` or a newer export of the same file: stop the jobs
@@ -216,7 +282,6 @@ pub(crate) fn start_next(mut runs: Vec<RunRequest>) {
         match ready_vars(&request) {
             Ok(vars) => break (request, vars),
             Err(needed) => {
-                release(std::slice::from_ref(&request));
                 skipped.push(echo(
                     EchoLevel::Warn,
                     format!(
@@ -225,6 +290,7 @@ pub(crate) fn start_next(mut runs: Vec<RunRequest>) {
                         request.label
                     ),
                 ));
+                release(vec![request]);
             }
         }
     };
@@ -238,13 +304,13 @@ pub(crate) fn start_next(mut runs: Vec<RunRequest>) {
         return super::session::submit(request, runs, &vars);
     }
     let rest = runs;
-    let fail = |text: String| not_started(&request, &rest, text);
     let Some(host_dir) = host_services::data_dir() else {
-        return fail("org: babel needs this plugin's data directory, and it has none".to_string());
+        let why = "org: babel needs this plugin's data directory, and it has none".to_string();
+        return not_started(request, rest, why);
     };
     let uuid = match host_services::new_uuid() {
         Ok(u) => u,
-        Err(e) => return fail(format!("org: cannot name the script: {e}")),
+        Err(e) => return not_started(request, rest, format!("org: cannot name the script: {e}")),
     };
     let file = format!("{uuid}.{}", request.ext);
     let script = format!("{SCRIPT_DIR}/{file}");
@@ -267,10 +333,8 @@ pub(crate) fn start_next(mut runs: Vec<RunRequest>) {
     body.push('\n');
     if let Err(e) = std::fs::create_dir_all(SCRIPT_DIR).and_then(|_| std::fs::write(&script, body))
     {
-        return fail(format!(
-            "org: cannot write the {} script: {e}",
-            request.label
-        ));
+        let why = format!("org: cannot write the {} script: {e}", request.label);
+        return not_started(request, rest, why);
     }
     let host_file = format!("{}/babel/{file}", host_dir.trim_end_matches('/'));
     let args: Vec<String> = request
@@ -293,7 +357,8 @@ pub(crate) fn start_next(mut runs: Vec<RunRequest>) {
         }),
         Err(e) => {
             let _ = std::fs::remove_file(&script);
-            fail(format!("org: the {} did not start: {e}", request.label));
+            let why = format!("org: the {} did not start: {e}", request.label);
+            not_started(request, rest, why);
         }
     }
 }
@@ -318,22 +383,57 @@ pub(crate) fn on_cancel(payload: &[u8]) {
     let Ok(buffer) = String::from_utf8_lossy(payload).parse::<u32>() else {
         return;
     };
+    // Counted before anything is let go of: what the cancel stops. It ends
+    // the buffer's sessions too, idle ones included: cancelling is how a
+    // session is reset.
+    // From what is held here, not from the claims in the store: a run's
+    // claims may be thousands, and listing them is more than a call's fuel.
+    let sessions = host_services::store_keys(&super::session::buffer_prefix(buffer)).len();
+    let (plans, claiming) = super::planner::cancel(buffer);
+    let mut running = claiming + super::session::in_flight(buffer);
     let ids: Vec<u64> = JOBS.with(|j| {
         let mut jobs = j.borrow_mut();
         jobs.iter_mut()
             .filter(|(_, job)| job.request.buffer == buffer)
             .map(|(id, job)| {
-                release(&job.rest);
-                job.rest.clear();
+                if job.request.export.is_none() {
+                    running += 1 + job.rest.len();
+                }
+                release(std::mem::take(&mut job.rest));
                 *id
             })
             .collect()
     });
+    post(cancel_echo(running, sessions, plans));
     for id in ids {
         host_services::cancel_job(id);
     }
     super::session::end_all(buffer, super::session::Ending::Cancelled);
     host_services::refresh_decorations();
+}
+
+/// What a cancel says it stopped: `running` blocks, `sessions` sessions,
+/// and `planned` runs not started yet.
+fn cancel_echo(running: usize, sessions: usize, planned: usize) -> Vec<Effect> {
+    let count = |n: usize, one: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {one}s")
+        }
+    };
+    let what = match (running, sessions) {
+        (0, 0) if planned > 0 => "org: cancelling a run before it started".to_string(),
+        (0, 0) => "org: no source block is running here".to_string(),
+        (_, 0) => format!("org: cancelling {}", count(running, "block")),
+        (0, _) => format!("org: ending {}", count(sessions, "session")),
+        _ => format!(
+            "org: cancelling {} and ending {}",
+            count(running, "block"),
+            count(sessions, "session")
+        ),
+    };
+    vec![echo(EchoLevel::Info, what)]
 }
 
 /// `job-output`: keep the lines, up to the cap.
@@ -392,7 +492,7 @@ pub(crate) fn complete(job: Finished, outcome: Result<(), String>) {
     // written — the block keeps the result it had.
     if let (Some(run), Err(e)) = (export, &outcome) {
         if e == "cancelled" {
-            release(&job.rest);
+            release(job.rest);
             crate::export::pipeline::on_block(run, Settled::Cancelled);
             return;
         }

@@ -52,6 +52,14 @@ rmp-serde = "1.3"
 # headerline — the term is dropped rather than silently matching nothing, since
 # an empty agenda that looks like a working filter is the worst answer here.
 regex-lite = "0.1"
+# A babel plan reads a large buffer over several events-seam calls, and each
+# step reads its lines as `&[&str]` borrowed from the text. Keeping the text
+# and its lines together between calls is a self-referential struct, which
+# safe Rust cannot write by hand; rebuilding the lines every step instead
+# costs ~67 fuel per line of the whole file per step (measured), so steps
+# would grow with the file and a million-line file would not fit one. Small,
+# dependency-free, no proc macro, and its API is safe.
+self_cell = "1"
 
 
 # The moved-from-lattice integration tests drive a REAL editor: they boot one,

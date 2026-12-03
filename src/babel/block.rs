@@ -93,6 +93,7 @@ pub(crate) fn src_bounds_at(
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::header_args::HeaderArgs;
 
@@ -136,16 +137,16 @@ pub(crate) struct Results {
 
 /// The value after a case-insensitive `#+<keyword>:` (indentation allowed).
 ///
-/// Every slice is `get`, never an index: this reads every `#+` line in the
-/// buffer, and a `#+TITLE: É…` puts a multibyte character exactly where a
-/// longer keyword's colon would be.
+/// The keyword is cut with `get`, never an index: this reads every `#+` line
+/// in the buffer, and a `#+TITLE: É…` puts a multibyte character exactly
+/// where a longer keyword's colon would be. Nothing is allocated, since it
+/// runs on every line of a plan.
 pub(crate) fn keyword_value<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
-    let t = line.trim_start();
-    let marker = t.get(..keyword.len() + 2)?;
-    let rest = t.get(keyword.len() + 2..)?.strip_prefix(':')?;
-    marker
-        .eq_ignore_ascii_case(&format!("#+{keyword}"))
-        .then(|| rest.trim())
+    let rest = line.trim_start().strip_prefix("#+")?;
+    if !rest.get(..keyword.len())?.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    Some(rest[keyword.len()..].strip_prefix(':')?.trim())
 }
 
 /// `#+RESULTS:` / `#+RESULTS[hash]:`, as `(hash, name)`.
@@ -169,16 +170,26 @@ fn results_keyword(line: &str) -> Option<(Option<String>, String)> {
 
 /// Undo org's escape of code lines that would otherwise read as org:
 /// `,*` and `,#+` (and `,,*` for a line that really began `,*`). One comma
-/// goes, the indentation stays.
-pub(crate) fn unescape(line: &str) -> String {
+/// goes, the indentation stays. Borrowed when there is nothing to undo,
+/// which is almost every line.
+pub(crate) fn unescape(line: &str) -> Cow<'_, str> {
     let indent = line.len() - line.trim_start().len();
     let rest = &line[indent..];
     match rest.strip_prefix(',') {
         Some(r) if r.starts_with('*') || r.starts_with("#+") || r.starts_with(",*") => {
-            format!("{}{}", &line[..indent], r)
+            Cow::Owned(format!("{}{}", &line[..indent], r))
         }
-        _ => line.to_string(),
+        _ => Cow::Borrowed(line),
     }
+}
+
+/// Whether `line` opens a result that runs to a closing line: a
+/// `:results:` drawer or a `#+begin_<kind>` block.
+pub(crate) fn opens_block(line: &str) -> bool {
+    let t = line.trim_start();
+    t.trim_end().eq_ignore_ascii_case(":results:")
+        || t.get(..8)
+            .is_some_and(|h| h.eq_ignore_ascii_case("#+begin_"))
 }
 
 /// The extent of the result whose keyword is on `k`.
@@ -247,18 +258,6 @@ fn results_extent(lines: &[&str], k: usize) -> usize {
 /// reading every block is one pass rather than one per named block.
 type NamedResults = HashMap<String, (usize, Option<String>)>;
 
-fn named_results(lines: &[&str]) -> NamedResults {
-    let mut out = NamedResults::new();
-    for (k, l) in lines.iter().enumerate() {
-        if let Some((hash, name)) = results_keyword(l) {
-            if !name.is_empty() {
-                out.entry(name).or_insert((k, hash));
-            }
-        }
-    }
-    out
-}
-
 /// The block's `#+RESULTS:`: the one after `#+end_src` (blank lines between
 /// allowed) unless it names another block, else — for a named block — a
 /// `#+RESULTS: <name>` anywhere in the file, from `named` when the file has
@@ -324,11 +323,13 @@ fn read_block(lines: &[&str], begin: usize, end: usize, named: Option<&NamedResu
         header.merge(&HeaderArgs::parse(h));
     }
     header.merge(&HeaderArgs::parse(header_text));
-    let body = lines[begin + 1..end]
-        .iter()
-        .map(|l| unescape(l))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut body = String::new();
+    for (n, l) in lines[begin + 1..end].iter().enumerate() {
+        if n > 0 {
+            body.push('\n');
+        }
+        body.push_str(&unescape(l));
+    }
     let results = find_results(lines, end, name.as_deref(), named);
     SrcBlock {
         lang,
@@ -356,23 +357,7 @@ pub(crate) fn src_block_at(lines: &[&str], at: u32) -> Option<SrcBlock> {
 
 /// Every source block in `lines`, in document order.
 pub(crate) fn src_blocks(lines: &[&str]) -> Vec<SrcBlock> {
-    blocks_in(lines, &named_results(lines))
-}
-
-fn blocks_in(lines: &[&str], named: &NamedResults) -> Vec<SrcBlock> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        if begin_src_header(lines[i]).is_some() {
-            if let Some(end) = (i + 1..lines.len()).find(|&j| is_end_src(lines[j])) {
-                out.push(read_block(lines, i, end, Some(named)));
-                i = end + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
+    Parsed::new(lines).index.into_owned().blocks
 }
 
 /// A headline's level, or `None` for any other line.
@@ -385,14 +370,63 @@ pub(crate) fn headline_level(line: &str) -> Option<usize> {
 /// next headline at its level or above (or the line count). `None` above
 /// the first headline.
 pub(crate) fn subtree_at(lines: &[&str], at: u32) -> Option<(u32, u32)> {
-    let at = (at as usize).min(lines.len().saturating_sub(1));
-    let (h, level) = (0..=at)
-        .rev()
-        .find_map(|i| headline_level(lines.get(i)?).map(|l| (i, l)))?;
-    let end = (h + 1..lines.len())
-        .find(|&i| headline_level(lines[i]).is_some_and(|l| l <= level))
-        .unwrap_or(lines.len());
-    Some((h as u32, end as u32))
+    SubtreeSearch::new(lines, at)
+        .step(lines, usize::MAX)
+        .flatten()
+}
+
+/// [`subtree_at`], a bounded number of lines a step: up from the line to
+/// its headline, then down to the next headline at that level or above.
+#[derive(Debug)]
+pub(crate) struct SubtreeSearch {
+    /// The line looked at next.
+    next: usize,
+    /// The headline found, and its level.
+    head: Option<(usize, usize)>,
+}
+
+impl SubtreeSearch {
+    pub(crate) fn new(lines: &[&str], at: u32) -> Self {
+        SubtreeSearch {
+            next: (at as usize).min(lines.len().saturating_sub(1)),
+            head: None,
+        }
+    }
+
+    /// Look at up to `budget` more lines: `None` while the search goes on,
+    /// then the subtree, `Some(None)` when the line is under no headline.
+    pub(crate) fn step(&mut self, lines: &[&str], budget: usize) -> Option<Option<(u32, u32)>> {
+        let mut left = budget.max(1);
+        loop {
+            if left == 0 {
+                return None;
+            }
+            left -= 1;
+            match self.head {
+                None => {
+                    if let Some(level) = lines.get(self.next).and_then(|l| headline_level(l)) {
+                        self.head = Some((self.next, level));
+                    } else if self.next == 0 {
+                        return Some(None);
+                    } else {
+                        self.next -= 1;
+                        continue;
+                    }
+                    self.next += 1;
+                }
+                Some((h, level)) => {
+                    let ends = lines
+                        .get(self.next)
+                        .is_none_or(|l| headline_level(l).is_some_and(|l| l <= level));
+                    if ends {
+                        let end = self.next.min(lines.len());
+                        return Some(Some((h as u32, end as u32)));
+                    }
+                    self.next += 1;
+                }
+            }
+        }
+    }
 }
 
 /// The `:NAME: value` properties in the drawer under the headline on `h`.
@@ -433,22 +467,63 @@ pub(crate) fn drawer_properties<'a>(lines: &[&'a str], h: usize) -> Vec<(String,
     out
 }
 
-/// One property of inheritance: org's rule, where a plain `name` replaces
-/// what was inherited and `name+` appends to it.
-fn accumulate(acc: &mut String, key: &str, value: &str, name: &str) {
-    if key == name {
-        *acc = value.to_string();
-    } else if key.strip_suffix('+') == Some(name) {
-        if !acc.is_empty() {
+/// Babel's defaults, the base every block's header arguments merge onto.
+const DEFAULT_HEADER_ARGS: &str =
+    ":results replace :session none :noweb no :tangle no :cache no :exports code";
+
+thread_local! {
+    /// [`DEFAULT_HEADER_ARGS`], parsed once: every block's merge starts from
+    /// it, and parsing it is most of what a merge costs.
+    static DEFAULTS: HeaderArgs = HeaderArgs::parse(DEFAULT_HEADER_ARGS);
+}
+
+/// What `levels` (as [`inherit`] takes them) add up to for a `lang` block:
+/// the `header-args` value and the `header-args:<lang>` one. Org's rule: a
+/// plain key replaces what was inherited and `key+` appends to it. Keys are
+/// lowercase, as the readers of properties leave them.
+fn inherited<'a>(
+    levels: impl IntoIterator<Item = (&'a str, &'a str)>,
+    lang: &str,
+) -> (String, String) {
+    let mut general = String::new();
+    let mut specific = String::new();
+    for (key, value) in levels {
+        let (name, append) = match key.strip_suffix('+') {
+            Some(name) => (name, true),
+            None => (key, false),
+        };
+        let acc = if name == "header-args" {
+            &mut general
+        } else if name.strip_prefix("header-args:").is_some_and(|l| {
+            l.len() == lang.len()
+                && l.bytes()
+                    .zip(lang.bytes())
+                    .all(|(a, b)| a == b.to_ascii_lowercase())
+        }) {
+            &mut specific
+        } else {
+            continue;
+        };
+        if !append {
+            acc.clear();
+        } else if !acc.is_empty() {
             acc.push(' ');
         }
         acc.push_str(value);
     }
+    (general, specific)
 }
 
-/// Babel's defaults, the base every block's header arguments merge onto.
-const DEFAULT_HEADER_ARGS: &str =
-    ":results replace :session none :noweb no :tangle no :cache no :exports code";
+/// Babel's defaults under the inherited `general` and `specific` values.
+fn inherited_base(general: &str, specific: &str) -> HeaderArgs {
+    let mut args = DEFAULTS.with(HeaderArgs::clone);
+    for level in [general, specific] {
+        if !level.is_empty() {
+            args.merge(&HeaderArgs::parse(level));
+        }
+    }
+    args
+}
 
 /// The header arguments of a `lang` block whose own are `own`, under
 /// `levels`: the properties above it, outermost first — the file's
@@ -459,44 +534,33 @@ pub(crate) fn inherit<'a>(
     lang: &str,
     own: &HeaderArgs,
 ) -> HeaderArgs {
-    let general = "header-args";
-    let lang = format!("header-args:{}", lang.to_ascii_lowercase());
-    let mut acc_general = String::new();
-    let mut acc_lang = String::new();
-    for (key, value) in levels {
-        accumulate(&mut acc_general, key, value, general);
-        accumulate(&mut acc_lang, key, value, &lang);
-    }
-    let mut args = HeaderArgs::parse(DEFAULT_HEADER_ARGS);
-    args.merge(&HeaderArgs::parse(&acc_general));
-    args.merge(&HeaderArgs::parse(&acc_lang));
+    let (general, specific) = inherited(levels, lang);
+    let mut args = inherited_base(&general, &specific);
     args.merge(own);
     args
 }
 
-/// The file's `#+PROPERTY:` lines, wherever they are, as `(key, value)`:
-/// the outermost level of every block's header arguments.
-fn file_properties<'a>(lines: &[&'a str]) -> Vec<(String, &'a str)> {
-    lines
-        .iter()
-        .filter_map(|l| keyword_value(l, "property"))
-        .map(|v| {
-            let (k, rest) = v.split_once(char::is_whitespace).unwrap_or((v, ""));
-            (k.to_ascii_lowercase(), rest.trim())
-        })
-        .collect()
+/// A `#+PROPERTY:` line's value as `(key, value)`, the key lowercased.
+fn property(value: &str) -> (String, String) {
+    let (k, rest) = value.split_once(char::is_whitespace).unwrap_or((value, ""));
+    (k.to_ascii_lowercase(), rest.trim().to_string())
 }
 
 /// [`Parsed::header`] for one block, by walking up from it: the reference
 /// the indexed merge is tested against.
 #[cfg(test)]
 pub(crate) fn effective_header_args(lines: &[&str], block: &SrcBlock) -> HeaderArgs {
-    effective_in(&file_properties(lines), lines, block)
+    let file_props: Vec<(String, String)> = lines
+        .iter()
+        .filter_map(|l| keyword_value(l, "property"))
+        .map(property)
+        .collect();
+    effective_in(&file_props, lines, block)
 }
 
 /// The merge for a block [`Parsed`] did not read: the headlines above it
 /// found by walking up from it.
-fn effective_in(file_props: &[(String, &str)], lines: &[&str], block: &SrcBlock) -> HeaderArgs {
+fn effective_in(file_props: &[(String, String)], lines: &[&str], block: &SrcBlock) -> HeaderArgs {
     // The headlines above the block, innermost first: each one shallower
     // than the last one found.
     let mut ancestors = Vec::new();
@@ -520,8 +584,8 @@ fn effective_in(file_props: &[(String, &str)], lines: &[&str], block: &SrcBlock)
         .collect();
     let levels = file_props
         .iter()
-        .chain(drawers.iter().flatten())
-        .map(|(k, v)| (k.as_str(), *v));
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(drawers.iter().flatten().map(|(k, v)| (k.as_str(), *v)));
     inherit(levels, &block.lang, &block.header)
 }
 
@@ -593,19 +657,23 @@ impl BlockKey {
     }
 }
 
-/// A document read once for planning: its blocks, each block's merged
-/// header arguments and body hash, and the names in it, so that keying,
-/// finding, merging and resolving a block cost what that block costs, not a
-/// read of the file each (design §5.5). Planning a run or a tangle reads
-/// every block and asks about each one, so anything that read the file per
-/// block would make the plan quadratic in the file.
-pub(crate) struct Parsed<'a> {
-    /// The buffer, one entry per line.
-    pub(crate) lines: &'a [&'a str],
+/// What reading a document finds: its blocks, each block's merged header
+/// arguments and body hash, and the names in it, so that keying, finding,
+/// merging and resolving a block cost what that block costs, not a read of
+/// the file each (design §5.5). Planning a run or a tangle reads every block
+/// and asks about each one, so anything that read the file per block would
+/// make the plan quadratic in the file.
+///
+/// Owned rather than borrowed from the lines, so that a read done over
+/// several calls ([`IndexBuild`]) keeps what it found between them.
+/// [`Parsed`] is an index over the lines it was read from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Index {
     /// Every source block, in document order.
     pub(crate) blocks: Vec<SrcBlock>,
-    /// `blocks[i]`'s effective header arguments.
-    headers: Vec<HeaderArgs>,
+    /// `blocks[i]`'s effective header arguments. Blocks under the same
+    /// headlines with no header of their own share one.
+    headers: Vec<Rc<HeaderArgs>>,
     /// `fnv` of `blocks[i]`'s body.
     hashes: Vec<u64>,
     /// The first block of each `#+NAME:`.
@@ -613,55 +681,301 @@ pub(crate) struct Parsed<'a> {
     /// The unnamed blocks of each language and body hash, in order: the
     /// twins an anonymous key tells apart.
     twins: HashMap<(String, u64), Vec<usize>>,
+    /// Where `blocks[i]` is among its twins (0 for a named block), so a
+    /// key is made without searching a group that may be thousands long.
+    ranks: Vec<u32>,
     /// The first `#+NAME:` line of each name, a block's or not.
-    name_lines: HashMap<&'a str, usize>,
-    file_props: Vec<(String, &'a str)>,
+    name_lines: HashMap<String, usize>,
+    /// The `#+PROPERTY:` lines, as `(key, value)`.
+    file_props: Vec<(String, String)>,
 }
 
-impl<'a> Parsed<'a> {
-    /// Read `lines` once. Linear in the file: one pass for the names and
-    /// results, one for the blocks, one for the headlines above them.
-    pub(crate) fn new(lines: &'a [&'a str]) -> Self {
-        let blocks = blocks_in(lines, &named_results(lines));
-        let file_props = file_properties(lines);
-        let mut name_lines = HashMap::new();
-        for (i, l) in lines.iter().enumerate() {
-            if let Some(n) = keyword_value(l, "name") {
-                name_lines.entry(n).or_insert(i);
+/// A read of a document that can stop and resume: [`step`](Self::step)
+/// reads about as many lines as it is told and says whether it is done, so
+/// a caller with a fuel budget per call reads a file of any size over as
+/// many calls as it takes. One step with an unbounded budget is
+/// [`Parsed::new`], so the read in steps and the read in one go are the same
+/// code.
+///
+/// Two passes. The first reads the keywords any block's read can need from
+/// anywhere in the file: `#+PROPERTY:` (the outermost level of every block's
+/// header arguments), `#+NAME:` and `#+RESULTS: <name>` (a named block's
+/// result need not be under it). The second reads the blocks, merging each
+/// with the headlines above it. Each pass touches a line once, and a line
+/// that does not start with `#+` costs a glance.
+#[derive(Debug, Default)]
+pub(crate) struct IndexBuild {
+    blocks_pass: bool,
+    /// The line the pass resumes at.
+    next: usize,
+    /// The `#+begin_src` line of the block whose `#+end_src` the blocks
+    /// pass is looking for.
+    open: Option<usize>,
+    named: NamedResults,
+    index: Index,
+    /// The headlines above [`walked`](Self::walked), outermost first.
+    stack: Vec<Ancestor>,
+    /// How far the headline walk has gone.
+    walked: usize,
+    /// The merge of each distinct `(header-args, header-args:<lang>)`
+    /// inheritance onto babel's defaults: a file's blocks mostly share a
+    /// few, and parsing them is most of what a merge costs.
+    bases: HashMap<(String, String), Rc<HeaderArgs>>,
+}
+
+/// A headline above the line a read has reached.
+#[derive(Debug)]
+struct Ancestor {
+    line: usize,
+    level: usize,
+    /// Its drawer's properties, once a block under it has needed them.
+    drawer: Option<Rc<Vec<(String, String)>>>,
+}
+
+/// Whether `line` may be a `#+` keyword, from its first byte: one that is
+/// ASCII, not whitespace and not `#` rules it out, which is almost every
+/// line of prose. Exact, not a heuristic: such a line is its own
+/// `trim_start`, and does not start `#+`. `trim_start` strips Unicode
+/// `White_Space`, whose ASCII members are tab to carriage return and space.
+fn may_be_keyword(line: &str) -> bool {
+    match line.as_bytes().first() {
+        Some(&b) => !b.is_ascii() || matches!(b, 0x09..=0x0D | b' ' | b'#'),
+        None => false,
+    }
+}
+
+/// What reading one block counts for against a step's budget, on top of
+/// its lines: its header merge and hash are worth about this many lines'
+/// glance.
+pub(crate) const BLOCK_LINES: usize = 40;
+
+impl Index {
+    /// The block `line` is in, from its `#+begin_src` to its `#+end_src`.
+    pub(crate) fn block_containing(&self, line: u32) -> Option<&SrcBlock> {
+        let i = self
+            .blocks
+            .partition_point(|b| b.begin_line <= line)
+            .checked_sub(1)?;
+        let block = &self.blocks[i];
+        (line <= block.end_line).then_some(block)
+    }
+}
+
+impl IndexBuild {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Read about `budget` more of `lines` — the same lines every step.
+    /// `true` once the read is done.
+    pub(crate) fn step(&mut self, lines: &[&str], budget: usize) -> bool {
+        let budget = budget.max(1);
+        if !self.blocks_pass {
+            let end = self.next.saturating_add(budget).min(lines.len());
+            for (i, line) in lines.iter().enumerate().take(end).skip(self.next) {
+                self.keywords(i, line);
             }
+            self.next = end;
+            if end == lines.len() {
+                self.blocks_pass = true;
+                self.next = 0;
+            }
+            return false;
         }
-        let headers = merged_headers(lines, &file_props, &blocks);
-        let hashes: Vec<u64> = blocks.iter().map(|b| fnv(&b.body)).collect();
-        let mut by_name = HashMap::new();
-        let mut twins: HashMap<(String, u64), Vec<usize>> = HashMap::new();
-        for (i, b) in blocks.iter().enumerate() {
-            match &b.name {
-                Some(n) => {
-                    by_name.entry(n.clone()).or_insert(i);
+        // A line at a time, so a step is bounded however the file is laid
+        // out: the headline walk keeps pace with the scan, and the search
+        // for a block's end goes on in the next step. Only reading a block
+        // once its end is found is one piece, as long as the block.
+        let mut spent = 0;
+        while self.next < lines.len() && spent < budget {
+            let i = self.next;
+            self.next += 1;
+            match self.open {
+                None => {
+                    spent += self.walk(lines, i + 1);
+                    if may_be_keyword(lines[i]) && begin_src_header(lines[i]).is_some() {
+                        self.open = Some(i);
+                    }
                 }
-                None => twins
-                    .entry((b.lang.clone(), hashes[i]))
-                    .or_default()
-                    .push(i),
+                Some(begin) => {
+                    spent += 1;
+                    if is_end_src(lines[i]) {
+                        self.open = None;
+                        let block = read_block(lines, begin, i, Some(&self.named));
+                        spent += self.add(lines, block) + (i - begin) + BLOCK_LINES;
+                    }
+                }
             }
         }
-        Parsed {
-            lines,
-            blocks,
-            headers,
-            hashes,
-            by_name,
-            twins,
-            name_lines,
-            file_props,
+        // A `#+begin_src` still open at the end has no `#+end_src`: it is
+        // not a block.
+        self.next >= lines.len()
+    }
+
+    /// Follow the headlines down to line `to`: the stack is then the
+    /// headlines above it. How many lines that took.
+    fn walk(&mut self, lines: &[&str], to: usize) -> usize {
+        let from = self.walked;
+        while self.walked < to {
+            if let Some(level) = headline_level(lines[self.walked]) {
+                while self.stack.last().is_some_and(|a| a.level >= level) {
+                    self.stack.pop();
+                }
+                self.stack.push(Ancestor {
+                    line: self.walked,
+                    level,
+                    drawer: None,
+                });
+            }
+            self.walked += 1;
+        }
+        self.walked.saturating_sub(from)
+    }
+
+    /// The first pass's read of line `i`.
+    fn keywords(&mut self, i: usize, line: &str) {
+        if !may_be_keyword(line) || !line.trim_start().starts_with("#+") {
+            return;
+        }
+        if let Some((hash, name)) = results_keyword(line) {
+            if !name.is_empty() {
+                self.named.entry(name).or_insert((i, hash));
+            }
+        } else if let Some(v) = keyword_value(line, "property") {
+            self.index.file_props.push(property(v));
+        } else if let Some(n) = keyword_value(line, "name") {
+            if !self.index.name_lines.contains_key(n) {
+                self.index.name_lines.insert(n.to_string(), i);
+            }
         }
     }
 
-    /// Where `block` is in [`blocks`](Self::blocks), when it is one of them.
+    /// Index `block`, merging it with the headlines above it. Returns the
+    /// lines the headline walk read.
+    ///
+    /// The headlines above a line are a stack: a headline pops every one at
+    /// its level or deeper and goes on top. At a block's first line the
+    /// stack is exactly the ancestors the walk up from it finds, outermost
+    /// first, so the merge reads each ancestor's drawer once per headline
+    /// however many blocks are under it.
+    fn add(&mut self, lines: &[&str], block: SrcBlock) -> usize {
+        // The walk has usually passed the block's first line already: the
+        // lines from there to its `#+begin_src` are `#+` keywords, never
+        // headlines, so the stack is the same either way.
+        let walked = self.walk(lines, (block.first_line as usize).min(lines.len()));
+        for Ancestor { line, drawer, .. } in &mut self.stack {
+            if drawer.is_none() {
+                let props = drawer_properties(lines, *line)
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_string()))
+                    .collect();
+                *drawer = Some(Rc::new(props));
+            }
+        }
+        let levels = self
+            .index
+            .file_props
+            .iter()
+            .chain(
+                self.stack
+                    .iter()
+                    .filter_map(|a| a.drawer.as_deref())
+                    .flatten(),
+            )
+            .map(|(k, v)| (k.as_str(), v.as_str()));
+        let key = inherited(levels, &block.lang);
+        let base = match self.bases.get(&key) {
+            Some(base) => Rc::clone(base),
+            None => {
+                let base = Rc::new(inherited_base(&key.0, &key.1));
+                self.bases.insert(key, Rc::clone(&base));
+                base
+            }
+        };
+        let header = if block.header.is_empty() {
+            base
+        } else {
+            let mut merged = HeaderArgs::clone(&base);
+            merged.merge(&block.header);
+            Rc::new(merged)
+        };
+        let index = &mut self.index;
+        let at = index.blocks.len();
+        let hash = fnv(&block.body);
+        let rank = match &block.name {
+            Some(n) => {
+                if !index.by_name.contains_key(n) {
+                    index.by_name.insert(n.clone(), at);
+                }
+                0
+            }
+            None => {
+                let twins = index.twins.entry((block.lang.clone(), hash)).or_default();
+                twins.push(at);
+                twins.len() - 1
+            }
+        };
+        index.ranks.push(rank as u32);
+        index.headers.push(header);
+        index.hashes.push(hash);
+        index.blocks.push(block);
+        walked
+    }
+
+    /// What the read found. Only meaningful once [`step`](Self::step) has
+    /// said it is done.
+    pub(crate) fn finish(self) -> Index {
+        self.index
+    }
+}
+
+/// A document read for planning: its lines and the [`Index`] of them.
+pub(crate) struct Parsed<'a> {
+    /// The buffer, one entry per line.
+    pub(crate) lines: &'a [&'a str],
+    index: Cow<'a, Index>,
+}
+
+impl<'a> std::ops::Deref for Parsed<'a> {
+    type Target = Index;
+
+    fn deref(&self) -> &Index {
+        &self.index
+    }
+}
+
+impl<'a> Parsed<'a> {
+    /// Read `lines` in one go. Linear in the file.
+    pub(crate) fn new(lines: &'a [&'a str]) -> Self {
+        let mut build = IndexBuild::new();
+        while !build.step(lines, usize::MAX) {}
+        Parsed {
+            lines,
+            index: Cow::Owned(build.finish()),
+        }
+    }
+
+    /// `lines` with the index an [`IndexBuild`] made of them.
+    pub(crate) fn over(lines: &'a [&'a str], index: &'a Index) -> Self {
+        Parsed {
+            lines,
+            index: Cow::Borrowed(index),
+        }
+    }
+
+    /// Where `block` is in [`blocks`](Index::blocks), when it is one of them.
     fn index_of(&self, block: &SrcBlock) -> Option<usize> {
         self.blocks
             .binary_search_by_key(&block.begin_line, |b| b.begin_line)
             .ok()
+    }
+
+    /// The block whose `#+begin_src` is on `line`, as the read found it.
+    pub(crate) fn block_at(&self, line: u32) -> Option<&SrcBlock> {
+        self.blocks
+            .binary_search_by_key(&line, |b| b.begin_line)
+            .ok()
+            .map(|i| &self.blocks[i])
     }
 
     /// The header arguments `block` runs with, in babel's order, later
@@ -671,7 +985,7 @@ impl<'a> Parsed<'a> {
     /// `#+begin_src` line (design §5.1).
     pub(crate) fn header(&self, block: &SrcBlock) -> Cow<'_, HeaderArgs> {
         match self.index_of(block) {
-            Some(i) => Cow::Borrowed(&self.headers[i]),
+            Some(i) => Cow::Borrowed(&*self.headers[i]),
             None => Cow::Owned(effective_in(&self.file_props, self.lines, block)),
         }
     }
@@ -691,20 +1005,26 @@ impl<'a> Parsed<'a> {
         if let Some(n) = &block.name {
             return BlockKey::Named(n.clone());
         }
-        let body_hash = self
-            .index_of(block)
-            .map_or_else(|| fnv(&block.body), |i| self.hashes[i]);
+        let at = self.index_of(block);
+        let body_hash = at.map_or_else(|| fnv(&block.body), |i| self.hashes[i]);
         let twins = self
             .twins
             .get(&(block.lang.clone(), body_hash))
             .map_or(&[][..], Vec::as_slice);
+        // A block from elsewhere (not one of these) is looked for.
+        let ordinal = at.map_or_else(
+            || {
+                twins
+                    .iter()
+                    .position(|&i| self.blocks[i].begin_line == block.begin_line)
+                    .unwrap_or(0) as u32
+            },
+            |i| self.ranks[i],
+        );
         BlockKey::Anonymous {
             lang: block.lang.clone(),
             body_hash,
-            ordinal: twins
-                .iter()
-                .position(|&i| self.blocks[i].begin_line == block.begin_line)
-                .unwrap_or(0) as u32,
+            ordinal,
             twins: twins.len() as u32,
             line: block.begin_line,
         }
@@ -735,48 +1055,6 @@ impl<'a> Parsed<'a> {
             }
         }
     }
-}
-
-/// Every block's effective header arguments, in one pass down the file.
-///
-/// The headlines above a line are a stack: a headline pops every one at its
-/// level or deeper and goes on top. At a block's first line the stack is
-/// exactly the ancestors the walk up from it finds, outermost first, so the
-/// merge reads each ancestor's drawer, once per headline however many
-/// blocks are under it.
-fn merged_headers(
-    lines: &[&str],
-    file_props: &[(String, &str)],
-    blocks: &[SrcBlock],
-) -> Vec<HeaderArgs> {
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    let mut drawers: HashMap<usize, Vec<(String, &str)>> = HashMap::new();
-    let mut next = 0;
-    let mut out = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        let first = (block.first_line as usize).min(lines.len());
-        while next < first {
-            if let Some(level) = headline_level(lines[next]) {
-                while stack.last().is_some_and(|&(_, l)| l >= level) {
-                    stack.pop();
-                }
-                stack.push((next, level));
-            }
-            next += 1;
-        }
-        for &(h, _) in &stack {
-            drawers
-                .entry(h)
-                .or_insert_with(|| drawer_properties(lines, h));
-        }
-        let inherited = stack.iter().filter_map(|(h, _)| drawers.get(h)).flatten();
-        let levels = file_props
-            .iter()
-            .chain(inherited)
-            .map(|(k, v)| (k.as_str(), *v));
-        out.push(inherit(levels, &block.lang, &block.header));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1050,6 +1328,29 @@ mod tests {
         }
     }
 
+    /// A read in steps is the read in one go, wherever a step stops: inside
+    /// a block, between a headline and its drawer, before the `#+PROPERTY:`
+    /// or the `#+RESULTS: late` a block needs.
+    #[test]
+    fn the_read_in_steps_is_the_read_in_one() {
+        let doc = format!(
+            "{NESTED}#+begin_src sh\ntwin\n#+end_src\n#+begin_src sh\ntwin\n#+end_src\n\
+             #+begin_src sh\nnever closed\n"
+        );
+        let l = lines(&doc);
+        let whole = Parsed::new(&l).index.into_owned();
+        assert_eq!(whole.blocks.len(), 10);
+        for budget in 0..=l.len() + 1 {
+            let mut build = IndexBuild::new();
+            let mut steps = 0;
+            while !build.step(&l, budget) {
+                steps += 1;
+                assert!(steps <= 2 * l.len() + 2, "budget {budget} never finishes");
+            }
+            assert_eq!(build.finish(), whole, "budget {budget}");
+        }
+    }
+
     #[test]
     fn the_results_index_finds_what_the_scan_finds() {
         let l = lines(NESTED);
@@ -1168,5 +1469,27 @@ mod tests {
         assert_eq!(subtree_at(&l, 2), Some((1, 5)));
         assert_eq!(subtree_at(&l, 4), Some((3, 5)));
         assert_eq!(subtree_at(&l, 6), Some((5, 7)));
+    }
+
+    /// The search in steps finds what the search in one go does, from every
+    /// line and at every step size.
+    #[test]
+    fn the_subtree_search_in_steps_is_the_search_in_one() {
+        for text in ["pre\n* A\nx\n** A1\ny\n* B\nz\n", "", "* only", "a\nb\n"] {
+            let l = lines(text);
+            for at in 0..=l.len() as u32 + 1 {
+                for budget in 1..=4 {
+                    let mut search = SubtreeSearch::new(&l, at);
+                    let found = loop {
+                        if let Some(found) = search.step(&l, budget) {
+                            break found;
+                        }
+                    };
+                    assert_eq!(found, subtree_at(&l, at), "{text:?} at {at} by {budget}");
+                }
+            }
+        }
+        let l = lines("pre\n* A\nx\n** A1\ny\n* B\nz\n");
+        assert_eq!(subtree_at(&l, 2), Some((1, 5)));
     }
 }

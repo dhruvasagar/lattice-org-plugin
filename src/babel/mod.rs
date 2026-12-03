@@ -371,7 +371,7 @@ pub(crate) fn apply_action(
             };
             Ok(run::confirm_or_start(
                 ctx.buffer_id,
-                &lines,
+                &block::Parsed::new(&lines),
                 &[block],
                 run::base_dir(doc).as_deref(),
             ))
@@ -387,18 +387,19 @@ pub(crate) fn apply_action(
             };
             let text = run::whole_text(doc);
             let lines: Vec<&str> = text.lines().collect();
+            let parsed = block::Parsed::new(&lines);
             // Found again by key: the user may have typed while the prompt
             // was open, and what runs must be what the prompt named.
-            let Some(blocks) = run::unpack(&lines, &packed).filter(|b| !b.is_empty()) else {
+            let Some(blocks) = run::unpack(&parsed, &packed).filter(|b| !b.is_empty()) else {
                 return Ok(echo(
                     EchoLevel::Warn,
                     "org: the blocks changed while the prompt was open — nothing ran",
                 ));
             };
-            match run::check(ctx.buffer_id, &lines, &blocks) {
+            match run::check(ctx.buffer_id, &parsed, &blocks) {
                 Ok(checked) => Ok(run::start(
                     ctx.buffer_id,
-                    &lines,
+                    &parsed,
                     &checked,
                     run::base_dir(doc).as_deref(),
                 )),
@@ -454,29 +455,35 @@ pub(crate) fn apply_ex_command(
     let lines: Vec<&str> = text.lines().collect();
     let base = run::base_dir(doc);
     match callback {
-        EXECUTE_BUFFER => Ok(run::confirm_or_start(
-            ctx.buffer_id,
-            &lines,
-            &block::src_blocks(&lines),
-            base.as_deref(),
-        )),
+        EXECUTE_BUFFER => {
+            let parsed = block::Parsed::new(&lines);
+            Ok(run::confirm_or_start(
+                ctx.buffer_id,
+                &parsed,
+                &parsed.blocks,
+                base.as_deref(),
+            ))
+        }
         EXECUTE_SUBTREE => {
             let Some((first, end)) = block::subtree_at(&lines, ctx.cursor.line) else {
                 return Ok(echo(EchoLevel::Info, "org: not under a headline"));
             };
-            let blocks: Vec<_> = block::src_blocks(&lines)
-                .into_iter()
+            let parsed = block::Parsed::new(&lines);
+            let blocks: Vec<_> = parsed
+                .blocks
+                .iter()
                 .filter(|b| b.begin_line > first && b.end_line < end)
+                .cloned()
                 .collect();
             Ok(run::confirm_or_start(
                 ctx.buffer_id,
-                &lines,
+                &parsed,
                 &blocks,
                 base.as_deref(),
             ))
         }
         TANGLE => Ok(tangle::tangle(
-            &lines,
+            &block::Parsed::new(&lines),
             doc.path().as_deref(),
             // A bad languages table costs `:tangle yes` its configured
             // extensions, not the tangle: babel's own names still apply.

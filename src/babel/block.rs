@@ -91,6 +91,9 @@ pub(crate) fn src_bounds_at(
     None
 }
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use super::header_args::HeaderArgs;
 
 /// A source block, read whole (OB.5).
@@ -239,10 +242,33 @@ fn results_extent(lines: &[&str], k: usize) -> usize {
     k
 }
 
+/// The first `#+RESULTS: <name>` line of each name in the file, with its
+/// `[hash]`: what a named block whose result is not under it reads, so
+/// reading every block is one pass rather than one per named block.
+type NamedResults = HashMap<String, (usize, Option<String>)>;
+
+fn named_results(lines: &[&str]) -> NamedResults {
+    let mut out = NamedResults::new();
+    for (k, l) in lines.iter().enumerate() {
+        if let Some((hash, name)) = results_keyword(l) {
+            if !name.is_empty() {
+                out.entry(name).or_insert((k, hash));
+            }
+        }
+    }
+    out
+}
+
 /// The block's `#+RESULTS:`: the one after `#+end_src` (blank lines between
 /// allowed) unless it names another block, else — for a named block — a
-/// `#+RESULTS: <name>` anywhere in the file.
-fn find_results(lines: &[&str], end_line: usize, name: Option<&str>) -> Option<Results> {
+/// `#+RESULTS: <name>` anywhere in the file, from `named` when the file has
+/// been indexed and by a scan when it has not.
+fn find_results(
+    lines: &[&str],
+    end_line: usize,
+    name: Option<&str>,
+    named: Option<&NamedResults>,
+) -> Option<Results> {
     let mut i = end_line + 1;
     while lines.get(i).is_some_and(|l| l.trim().is_empty()) {
         i += 1;
@@ -258,6 +284,10 @@ fn find_results(lines: &[&str], end_line: usize, name: Option<&str>) -> Option<R
         }
     }
     let name = name?;
+    if let Some(named) = named {
+        let (k, hash) = named.get(name)?;
+        return Some(at(*k, hash.clone()));
+    }
     lines.iter().enumerate().find_map(|(k, l)| {
         let (hash, kw_name) = results_keyword(l)?;
         (kw_name == name).then(|| at(k, hash))
@@ -265,7 +295,7 @@ fn find_results(lines: &[&str], end_line: usize, name: Option<&str>) -> Option<R
 }
 
 /// Read the block whose markers are on `begin` and `end`.
-fn read_block(lines: &[&str], begin: usize, end: usize) -> SrcBlock {
+fn read_block(lines: &[&str], begin: usize, end: usize, named: Option<&NamedResults>) -> SrcBlock {
     let header_text = begin_src_header(lines[begin]).unwrap_or("");
     let lang = header_text
         .split_whitespace()
@@ -299,7 +329,7 @@ fn read_block(lines: &[&str], begin: usize, end: usize) -> SrcBlock {
         .map(|l| unescape(l))
         .collect::<Vec<_>>()
         .join("\n");
-    let results = find_results(lines, end, name.as_deref());
+    let results = find_results(lines, end, name.as_deref(), named);
     SrcBlock {
         lang,
         name,
@@ -320,17 +350,22 @@ pub(crate) fn src_block_at(lines: &[&str], at: u32) -> Option<SrcBlock> {
         lines,
         b.begin_line as usize,
         b.end_line as usize,
+        None,
     ))
 }
 
 /// Every source block in `lines`, in document order.
 pub(crate) fn src_blocks(lines: &[&str]) -> Vec<SrcBlock> {
+    blocks_in(lines, &named_results(lines))
+}
+
+fn blocks_in(lines: &[&str], named: &NamedResults) -> Vec<SrcBlock> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         if begin_src_header(lines[i]).is_some() {
             if let Some(end) = (i + 1..lines.len()).find(|&j| is_end_src(lines[j])) {
-                out.push(read_block(lines, i, end));
+                out.push(read_block(lines, i, end, Some(named)));
                 i = end + 1;
                 continue;
             }
@@ -439,23 +474,28 @@ pub(crate) fn inherit<'a>(
     args
 }
 
-/// The header arguments `block` runs with, in babel's order, later winning:
-/// babel's defaults → `#+PROPERTY: header-args` → `header-args:<lang>` (each
-/// inherited down the headlines above the block, org's property rule) → the
-/// block's own `#+HEADER:` lines and `#+begin_src` line (design §5.1).
-pub(crate) fn effective_header_args(lines: &[&str], block: &SrcBlock) -> HeaderArgs {
-    // The file is the outermost level: `#+PROPERTY:` lines, wherever they are.
-    let file_props: Vec<(String, &str)> = lines
+/// The file's `#+PROPERTY:` lines, wherever they are, as `(key, value)`:
+/// the outermost level of every block's header arguments.
+fn file_properties<'a>(lines: &[&'a str]) -> Vec<(String, &'a str)> {
+    lines
         .iter()
         .filter_map(|l| keyword_value(l, "property"))
         .map(|v| {
             let (k, rest) = v.split_once(char::is_whitespace).unwrap_or((v, ""));
             (k.to_ascii_lowercase(), rest.trim())
         })
-        .collect();
-    effective_in(&file_props, lines, block)
+        .collect()
 }
 
+/// [`Parsed::header`] for one block, by walking up from it: the reference
+/// the indexed merge is tested against.
+#[cfg(test)]
+pub(crate) fn effective_header_args(lines: &[&str], block: &SrcBlock) -> HeaderArgs {
+    effective_in(&file_properties(lines), lines, block)
+}
+
+/// The merge for a block [`Parsed`] did not read: the headlines above it
+/// found by walking up from it.
 fn effective_in(file_props: &[(String, &str)], lines: &[&str], block: &SrcBlock) -> HeaderArgs {
     // The headlines above the block, innermost first: each one shallower
     // than the last one found.
@@ -516,27 +556,6 @@ fn fnv(text: &str) -> u64 {
 }
 
 impl BlockKey {
-    /// The key of `block`, one of the blocks in `lines`.
-    pub(crate) fn of(lines: &[&str], block: &SrcBlock) -> Self {
-        if let Some(n) = &block.name {
-            return BlockKey::Named(n.clone());
-        }
-        let body_hash = fnv(&block.body);
-        let twins: Vec<u32> = twins(&src_blocks(lines), &block.lang, body_hash)
-            .map(|b| b.begin_line)
-            .collect();
-        BlockKey::Anonymous {
-            lang: block.lang.clone(),
-            body_hash,
-            ordinal: twins
-                .iter()
-                .position(|l| *l == block.begin_line)
-                .unwrap_or(0) as u32,
-            twins: twins.len() as u32,
-            line: block.begin_line,
-        }
-    }
-
     /// One string, for the store and for a confirm's single argument slot
     /// (design §2): `n:<name>` or `a:<hash>:<ordinal>:<twins>:<line>:<lang>`.
     /// The free-text part goes last so it may hold anything.
@@ -572,13 +591,130 @@ impl BlockKey {
             line,
         })
     }
+}
 
-    /// The block this key names in `lines` as they are now, or `None` when
-    /// it is gone or its body changed — never a guess (design §5.3).
-    pub(crate) fn find(&self, lines: &[&str]) -> Option<SrcBlock> {
-        let blocks = src_blocks(lines);
-        match self {
-            BlockKey::Named(n) => blocks.into_iter().find(|b| b.name.as_deref() == Some(n)),
+/// A document read once for planning: its blocks, each block's merged
+/// header arguments and body hash, and the names in it, so that keying,
+/// finding, merging and resolving a block cost what that block costs, not a
+/// read of the file each (design §5.5). Planning a run or a tangle reads
+/// every block and asks about each one, so anything that read the file per
+/// block would make the plan quadratic in the file.
+pub(crate) struct Parsed<'a> {
+    /// The buffer, one entry per line.
+    pub(crate) lines: &'a [&'a str],
+    /// Every source block, in document order.
+    pub(crate) blocks: Vec<SrcBlock>,
+    /// `blocks[i]`'s effective header arguments.
+    headers: Vec<HeaderArgs>,
+    /// `fnv` of `blocks[i]`'s body.
+    hashes: Vec<u64>,
+    /// The first block of each `#+NAME:`.
+    by_name: HashMap<String, usize>,
+    /// The unnamed blocks of each language and body hash, in order: the
+    /// twins an anonymous key tells apart.
+    twins: HashMap<(String, u64), Vec<usize>>,
+    /// The first `#+NAME:` line of each name, a block's or not.
+    name_lines: HashMap<&'a str, usize>,
+    file_props: Vec<(String, &'a str)>,
+}
+
+impl<'a> Parsed<'a> {
+    /// Read `lines` once. Linear in the file: one pass for the names and
+    /// results, one for the blocks, one for the headlines above them.
+    pub(crate) fn new(lines: &'a [&'a str]) -> Self {
+        let blocks = blocks_in(lines, &named_results(lines));
+        let file_props = file_properties(lines);
+        let mut name_lines = HashMap::new();
+        for (i, l) in lines.iter().enumerate() {
+            if let Some(n) = keyword_value(l, "name") {
+                name_lines.entry(n).or_insert(i);
+            }
+        }
+        let headers = merged_headers(lines, &file_props, &blocks);
+        let hashes: Vec<u64> = blocks.iter().map(|b| fnv(&b.body)).collect();
+        let mut by_name = HashMap::new();
+        let mut twins: HashMap<(String, u64), Vec<usize>> = HashMap::new();
+        for (i, b) in blocks.iter().enumerate() {
+            match &b.name {
+                Some(n) => {
+                    by_name.entry(n.clone()).or_insert(i);
+                }
+                None => twins
+                    .entry((b.lang.clone(), hashes[i]))
+                    .or_default()
+                    .push(i),
+            }
+        }
+        Parsed {
+            lines,
+            blocks,
+            headers,
+            hashes,
+            by_name,
+            twins,
+            name_lines,
+            file_props,
+        }
+    }
+
+    /// Where `block` is in [`blocks`](Self::blocks), when it is one of them.
+    fn index_of(&self, block: &SrcBlock) -> Option<usize> {
+        self.blocks
+            .binary_search_by_key(&block.begin_line, |b| b.begin_line)
+            .ok()
+    }
+
+    /// The header arguments `block` runs with, in babel's order, later
+    /// winning: babel's defaults → `#+PROPERTY: header-args` →
+    /// `header-args:<lang>` (each inherited down the headlines above the
+    /// block, org's property rule) → the block's own `#+HEADER:` lines and
+    /// `#+begin_src` line (design §5.1).
+    pub(crate) fn header(&self, block: &SrcBlock) -> Cow<'_, HeaderArgs> {
+        match self.index_of(block) {
+            Some(i) => Cow::Borrowed(&self.headers[i]),
+            None => Cow::Owned(effective_in(&self.file_props, self.lines, block)),
+        }
+    }
+
+    /// The block named `name`, the first when two share it.
+    pub(crate) fn named(&self, name: &str) -> Option<&SrcBlock> {
+        self.by_name.get(name).map(|&i| &self.blocks[i])
+    }
+
+    /// The `#+NAME: name` line, whatever it names.
+    pub(crate) fn name_line(&self, name: &str) -> Option<usize> {
+        self.name_lines.get(name).copied()
+    }
+
+    /// The key of `block`, one of these blocks.
+    pub(crate) fn key(&self, block: &SrcBlock) -> BlockKey {
+        if let Some(n) = &block.name {
+            return BlockKey::Named(n.clone());
+        }
+        let body_hash = self
+            .index_of(block)
+            .map_or_else(|| fnv(&block.body), |i| self.hashes[i]);
+        let twins = self
+            .twins
+            .get(&(block.lang.clone(), body_hash))
+            .map_or(&[][..], Vec::as_slice);
+        BlockKey::Anonymous {
+            lang: block.lang.clone(),
+            body_hash,
+            ordinal: twins
+                .iter()
+                .position(|&i| self.blocks[i].begin_line == block.begin_line)
+                .unwrap_or(0) as u32,
+            twins: twins.len() as u32,
+            line: block.begin_line,
+        }
+    }
+
+    /// The block `key` names in these lines, or `None` when it is gone or
+    /// its body changed — never a guess (design §5.3).
+    pub(crate) fn find(&self, key: &BlockKey) -> Option<&SrcBlock> {
+        match key {
+            BlockKey::Named(n) => self.named(n),
             BlockKey::Anonymous {
                 lang,
                 body_hash,
@@ -586,29 +722,61 @@ impl BlockKey {
                 twins: was,
                 line,
             } => {
-                let found: Vec<&SrcBlock> = twins(&blocks, lang, *body_hash).collect();
+                let found = self.twins.get(&(lang.clone(), *body_hash))?;
                 let pick = if found.len() as u32 == *was {
                     found.get(*ordinal as usize).copied()
                 } else {
                     found
-                        .into_iter()
-                        .min_by_key(|b| b.begin_line.abs_diff(*line))
+                        .iter()
+                        .copied()
+                        .min_by_key(|&i| self.blocks[i].begin_line.abs_diff(*line))
                 };
-                pick.cloned()
+                pick.map(|i| &self.blocks[i])
             }
         }
     }
 }
 
-/// The unnamed blocks of `lang` whose body hashes to `body_hash`, in order.
-fn twins<'a>(
-    blocks: &'a [SrcBlock],
-    lang: &'a str,
-    body_hash: u64,
-) -> impl Iterator<Item = &'a SrcBlock> + 'a {
-    blocks
-        .iter()
-        .filter(move |b| b.name.is_none() && b.lang == lang && fnv(&b.body) == body_hash)
+/// Every block's effective header arguments, in one pass down the file.
+///
+/// The headlines above a line are a stack: a headline pops every one at its
+/// level or deeper and goes on top. At a block's first line the stack is
+/// exactly the ancestors the walk up from it finds, outermost first, so the
+/// merge reads each ancestor's drawer, once per headline however many
+/// blocks are under it.
+fn merged_headers(
+    lines: &[&str],
+    file_props: &[(String, &str)],
+    blocks: &[SrcBlock],
+) -> Vec<HeaderArgs> {
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut drawers: HashMap<usize, Vec<(String, &str)>> = HashMap::new();
+    let mut next = 0;
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let first = (block.first_line as usize).min(lines.len());
+        while next < first {
+            if let Some(level) = headline_level(lines[next]) {
+                while stack.last().is_some_and(|&(_, l)| l >= level) {
+                    stack.pop();
+                }
+                stack.push((next, level));
+            }
+            next += 1;
+        }
+        for &(h, _) in &stack {
+            drawers
+                .entry(h)
+                .or_insert_with(|| drawer_properties(lines, h));
+        }
+        let inherited = stack.iter().filter_map(|(h, _)| drawers.get(h)).flatten();
+        let levels = file_props
+            .iter()
+            .chain(inherited)
+            .map(|(k, v)| (k.as_str(), *v));
+        out.push(inherit(levels, &block.lang, &block.header));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -825,26 +993,136 @@ mod tests {
     fn block_keys_round_trip_and_tell_identical_blocks_apart_by_line() {
         let text = "#+begin_src sh\necho\n#+end_src\nmid\n#+begin_src sh\necho\n#+end_src\n";
         let l = lines(text);
-        let blocks = src_blocks(&l);
-        let (a, b) = (BlockKey::of(&l, &blocks[0]), BlockKey::of(&l, &blocks[1]));
+        let doc = Parsed::new(&l);
+        let (a, b) = (doc.key(&doc.blocks[0]), doc.key(&doc.blocks[1]));
         assert_ne!(a, b);
         for key in [&a, &b, &BlockKey::Named("x:y".to_string())] {
             assert_eq!(BlockKey::decode(&key.encode()).as_ref(), Some(key));
         }
-        assert_eq!(a.find(&l).unwrap().begin_line, 0);
-        assert_eq!(b.find(&l).unwrap().begin_line, 4);
+        let at =
+            |lines: &[&str], key: &BlockKey| Parsed::new(lines).find(key).map(|b| b.begin_line);
+        assert_eq!(at(&l, &a), Some(0));
+        assert_eq!(at(&l, &b), Some(4));
         // Two lines inserted above: each still finds its own.
         let shifted = format!("new\nnew\n{text}");
         let l2 = lines(&shifted);
-        assert_eq!(a.find(&l2).unwrap().begin_line, 2);
-        assert_eq!(b.find(&l2).unwrap().begin_line, 6);
+        assert_eq!(at(&l2, &a), Some(2));
+        assert_eq!(at(&l2, &b), Some(6));
         // One twin's body changed: the count moved, so the line decides —
         // and the edited block is not a candidate at all.
         let edited = text.replacen("echo", "echo changed", 1);
         let l3 = lines(&edited);
-        assert_eq!(b.find(&l3).map(|b| b.begin_line), Some(4));
+        assert_eq!(at(&l3, &b), Some(4));
         let both = text.replace("echo", "other");
-        assert!(a.find(&lines(&both)).is_none());
+        assert_eq!(at(&lines(&both), &a), None);
+    }
+
+    /// A file shaped to catch a merge that reads the wrong drawers: blocks
+    /// above the first headline, under siblings, under a deeper headline
+    /// that closes before a shallower one, behind `#+NAME:` / `#+HEADER:`
+    /// lines, and a `#+PROPERTY:` after them all (it still counts).
+    const NESTED: &str = "#+begin_src sh\ntop\n#+end_src\n\
+        * A\n:PROPERTIES:\n:header-args: :dir /a\n:END:\n\
+        #+NAME: in-a\n#+HEADER: :results table\n#+begin_src sh\na\n#+end_src\n\
+        ** A1\n:PROPERTIES:\n:header-args+: :noweb yes\n:END:\n\
+        *** A1x\n#+begin_src python :session s\nx\n#+end_src\n\
+        ** A2\n#+begin_src sh\na2\n#+end_src\n\
+        * B\nSCHEDULED: <2026-11-22>\n:PROPERTIES:\n:header-args:sh: :session b\n:END:\n\
+        **** deep\n#+begin_src sh\ndeep\n#+end_src\n\
+        ** B1\n#+begin_src sh\nb1\n#+end_src\n\
+        #+begin_src sh\nb1 again\n#+end_src\n\
+        #+NAME: late\n#+begin_src sh\nl\n#+end_src\n\
+        * C\n#+RESULTS: late\n: 1\n\
+        #+PROPERTY: header-args :tangle yes\n";
+
+    #[test]
+    fn the_one_pass_merge_is_the_walk_up_from_each_block() {
+        let l = lines(NESTED);
+        let doc = Parsed::new(&l);
+        assert_eq!(doc.blocks.len(), 8);
+        for b in &doc.blocks {
+            assert_eq!(
+                *doc.header(b),
+                effective_header_args(&l, b),
+                "the block on line {}",
+                b.begin_line
+            );
+        }
+    }
+
+    #[test]
+    fn the_results_index_finds_what_the_scan_finds() {
+        let l = lines(NESTED);
+        let doc = Parsed::new(&l);
+        for b in &doc.blocks {
+            assert_eq!(
+                Some(b),
+                src_block_at(&l, b.begin_line).as_ref(),
+                "the block on line {}",
+                b.begin_line
+            );
+        }
+        let late = doc.named("late").unwrap();
+        assert!(late.results.is_some(), "a result under another headline");
+    }
+
+    #[test]
+    fn a_block_from_elsewhere_is_merged_by_the_walk() {
+        let l = lines(NESTED);
+        let doc = Parsed::new(&l);
+        let mut stray = doc.blocks[3].clone();
+        stray.begin_line += 1;
+        assert_eq!(*doc.header(&stray), effective_header_args(&l, &stray));
+    }
+
+    /// What planning pays, over files of 50, 200 and 1,000 blocks: one
+    /// parse, then each block's key, merge, noweb and `:var` — what a whole
+    /// buffer run asks of every block. Linear means the per-block time stays
+    /// flat as the file grows. `cargo test --release plan_timing --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing; run with --release --ignored --nocapture"]
+    fn plan_timing() {
+        for blocks in [50, 200, 1_000] {
+            let mut text = String::from("#+PROPERTY: header-args :results output\n");
+            for i in 0..blocks {
+                if i % 10 == 0 {
+                    text.push_str(&format!(
+                        "* Section {i}\n:PROPERTIES:\n:header-args+: :dir /tmp\n:END:\n"
+                    ));
+                }
+                text.push_str(&format!("prose before block {i}\nmore prose\n"));
+                let var = if i > 0 {
+                    format!(" :var x=b{}", i - 1)
+                } else {
+                    String::new()
+                };
+                text.push_str(&format!(
+                    "#+NAME: b{i}\n#+begin_src sh :noweb yes{var}\necho {i}\n#+end_src\n\n#+RESULTS: b{i}\n: {i}\n\n"
+                ));
+            }
+            let n = 20;
+            let start = std::time::Instant::now();
+            for _ in 0..n {
+                let l: Vec<&str> = text.lines().collect();
+                let doc = Parsed::new(&l);
+                for b in &doc.blocks {
+                    let header = doc.header(b);
+                    std::hint::black_box(doc.key(b));
+                    std::hint::black_box(
+                        super::super::noweb::expand(&doc, b, super::super::noweb::Context::Run)
+                            .unwrap(),
+                    );
+                    std::hint::black_box(super::super::vars::resolve(&doc, &header, &[]).unwrap());
+                }
+            }
+            let per = start.elapsed() / n;
+            println!(
+                "{blocks} blocks, {} lines: plan {per:?}, {:?} per block",
+                text.lines().count(),
+                per / blocks
+            );
+        }
     }
 
     /// OB.5's measurement: `C-c C-c` reads the whole buffer and merges, so

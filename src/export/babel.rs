@@ -35,7 +35,7 @@ use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use crate::babel::block::{
-    drawer_properties, effective_header_args, headline_level, inherit, src_blocks, SrcBlock,
+    drawer_properties, headline_level, inherit, src_blocks, Parsed, SrcBlock,
 };
 use crate::babel::header_args::HeaderArgs;
 use crate::babel::results::Insertion;
@@ -280,7 +280,7 @@ impl Planning {
     /// why the export cannot run them, as babel refuses such a run.
     pub(crate) fn step(
         &mut self,
-        lines: &[&str],
+        doc: &Parsed,
         buffer: u32,
         export: u64,
         base: Option<&str>,
@@ -291,15 +291,13 @@ impl Planning {
                 break;
             };
             let root_line = root.begin_line;
-            for block in crate::babel::run::expand(lines, std::slice::from_ref(&root))? {
+            for block in crate::babel::run::expand(doc, std::slice::from_ref(&root))? {
                 if !self.planned.insert(block.begin_line) {
                     continue;
                 }
                 // What a chained `:var` needs runs only as the root would:
                 // its own `:eval` may keep it from running for an export.
-                if block.begin_line != root_line
-                    && !evaluates_in_export(&effective_header_args(lines, &block))
-                {
+                if block.begin_line != root_line && !evaluates_in_export(&doc.header(&block)) {
                     continue;
                 }
                 let Some(lang) = self.languages.iter().find(|l| l.name == block.lang) else {
@@ -310,7 +308,7 @@ impl Planning {
                 };
                 let mut run = crate::babel::run::request(
                     buffer,
-                    lines,
+                    doc,
                     &block,
                     lang,
                     base,

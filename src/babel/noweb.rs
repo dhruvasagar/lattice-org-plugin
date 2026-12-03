@@ -14,7 +14,7 @@
 //! never. A reference that names nothing is left as written, as babel leaves
 //! it: `<<EOF` and `a << b` are ordinary code in many languages.
 
-use super::block::{effective_header_args, src_blocks, SrcBlock};
+use super::block::{Parsed, SrcBlock};
 use super::vars::{value_of_result, Value};
 
 /// The most text one expansion may produce. References form a graph, not
@@ -42,8 +42,8 @@ pub(crate) enum Context {
 }
 
 /// Whether `:noweb` expands `block` for `ctx`.
-fn applies(lines: &[&str], block: &SrcBlock, ctx: Context) -> Result<bool, String> {
-    let header = effective_header_args(lines, block);
+fn applies(doc: &Parsed, block: &SrcBlock, ctx: Context) -> Result<bool, String> {
+    let header = doc.header(block);
     let Some(words) = header.get("noweb") else {
         return Ok(false);
     };
@@ -61,25 +61,23 @@ fn applies(lines: &[&str], block: &SrcBlock, ctx: Context) -> Result<bool, Strin
 
 /// `block`'s body as it runs or tangles: expanded when its `:noweb` says so
 /// for `ctx`, as written otherwise.
-pub(crate) fn expand(lines: &[&str], block: &SrcBlock, ctx: Context) -> Result<String, String> {
-    let all = src_blocks(lines);
+pub(crate) fn expand(doc: &Parsed, block: &SrcBlock, ctx: Context) -> Result<String, String> {
     let mut path = vec![block
         .name
         .clone()
         .unwrap_or_else(|| "this block".to_string())];
     let mut budget = MAX_EXPANSION;
-    expand_body(lines, &all, block, ctx, &mut path, &mut budget)
+    expand_body(doc, block, ctx, &mut path, &mut budget)
 }
 
 fn expand_body(
-    lines: &[&str],
-    all: &[SrcBlock],
+    doc: &Parsed,
     block: &SrcBlock,
     ctx: Context,
     path: &mut Vec<String>,
     budget: &mut usize,
 ) -> Result<String, String> {
-    if !applies(lines, block, ctx)? {
+    if !applies(doc, block, ctx)? {
         return Ok(block.body.clone());
     }
     let mut out: Vec<String> = Vec::new();
@@ -89,7 +87,7 @@ fn expand_body(
             out.push(line.to_string());
             continue;
         };
-        let Some(text) = resolve(lines, all, reference, ctx, path, budget)? else {
+        let Some(text) = resolve(doc, reference, ctx, path, budget)? else {
             spend(budget, line.len() + 1)?;
             out.push(line.to_string());
             continue;
@@ -130,15 +128,14 @@ fn reference_in(line: &str) -> Option<(&str, &str, &str)> {
 
 /// The text `<<reference>>` stands for, or `None` when nothing is named so.
 fn resolve(
-    lines: &[&str],
-    all: &[SrcBlock],
+    doc: &Parsed,
     reference: &str,
     ctx: Context,
     path: &mut Vec<String>,
     budget: &mut usize,
 ) -> Result<Option<String>, String> {
     if let Some(name) = reference.strip_suffix("()") {
-        let Some(block) = all.iter().find(|b| b.name.as_deref() == Some(name)) else {
+        let Some(block) = doc.named(name) else {
             return Ok(None);
         };
         let Some(r) = &block.results else {
@@ -147,7 +144,8 @@ fn resolve(
                  first"
             ));
         };
-        let body = lines
+        let body = doc
+            .lines
             .get(r.keyword_line as usize + 1..=r.end_line as usize)
             .unwrap_or_default();
         return Ok(Some(text_of(&value_of_result(body))));
@@ -157,14 +155,15 @@ fn resolve(
             "org: `<<{reference}>>` calls a block with arguments, which is not supported"
         ));
     }
-    let named: Vec<&SrcBlock> = match all.iter().find(|b| b.name.as_deref() == Some(reference)) {
+    let named: Vec<&SrcBlock> = match doc.named(reference) {
         Some(b) => vec![b],
         // Babel's other source: every block that says `:noweb-ref name`,
         // in document order.
-        None => all
+        None => doc
+            .blocks
             .iter()
             .filter(|b| {
-                effective_header_args(lines, b)
+                doc.header(b)
                     .get("noweb-ref")
                     .is_some_and(|w| w.join(" ").trim().trim_matches('"') == reference)
             })
@@ -184,7 +183,7 @@ fn resolve(
     path.push(reference.to_string());
     let mut parts = Vec::with_capacity(named.len());
     for b in named {
-        let body = expand_body(lines, all, b, ctx, path, budget)?;
+        let body = expand_body(doc, b, ctx, path, budget)?;
         parts.push(body.strip_suffix('\n').unwrap_or(&body).to_string());
     }
     path.pop();
@@ -209,11 +208,9 @@ mod tests {
 
     fn expand_named(doc: &str, name: &str, ctx: Context) -> Result<String, String> {
         let lines: Vec<&str> = doc.lines().collect();
-        let block = src_blocks(&lines)
-            .into_iter()
-            .find(|b| b.name.as_deref() == Some(name))
-            .unwrap();
-        expand(&lines, &block, ctx)
+        let doc = Parsed::new(&lines);
+        let block = doc.named(name).unwrap();
+        expand(&doc, block, ctx)
     }
 
     #[test]

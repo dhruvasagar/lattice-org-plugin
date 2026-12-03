@@ -13,7 +13,7 @@
 //! sees that path's `document-saved` — vim's `BufWritePost`, which is the
 //! moment it is true.
 
-use super::block::{effective_header_args, src_blocks, SrcBlock};
+use super::block::{Parsed, SrcBlock};
 use super::header_args::HeaderArgs;
 use super::Language;
 use crate::lattice::plugin_host::host_services;
@@ -136,14 +136,14 @@ fn target_path(
     }
 }
 
-/// The files the blocks in `lines` tangle to, in the order they first
+/// The files the blocks in `doc` tangle to, in the order they first
 /// appear, or why the tangle cannot be planned.
 ///
 /// Babel's layout: a target's blocks in document order, a blank line between
 /// two blocks unless the later one says `:padline no`, every block ending
 /// in a newline, and the first `:shebang` among its blocks as line one.
 pub(crate) fn plan(
-    lines: &[&str],
+    doc: &Parsed,
     file: Option<&str>,
     languages: &[Language],
 ) -> Result<Vec<Target>, String> {
@@ -154,15 +154,15 @@ pub(crate) fn plan(
         notes: Vec<String>,
     }
     let mut targets: Vec<Building> = Vec::new();
-    for block in src_blocks(lines) {
-        let header = effective_header_args(lines, &block);
+    for block in &doc.blocks {
+        let header = doc.header(block);
         let Some(value) = word(&header, "tangle") else {
             continue;
         };
         if value.eq_ignore_ascii_case("no") {
             continue;
         }
-        let path = target_path(&value, &block, file, languages)?;
+        let path = target_path(&value, block, file, languages)?;
         let padline = !word(&header, "padline").is_some_and(|p| p.eq_ignore_ascii_case("no"));
         let shebang = word(&header, "shebang");
         let i = match targets.iter().position(|t| t.path == path) {
@@ -181,10 +181,10 @@ pub(crate) fn plan(
         if t.shebang.is_none() {
             t.shebang = shebang;
         }
-        let mut body = super::noweb::expand(lines, &block, super::noweb::Context::Tangle)?;
+        let mut body = super::noweb::expand(doc, block, super::noweb::Context::Tangle)?;
         // `:var` goes into the file as the run would set it, as babel's
         // `org-babel-expand-body` writes it: readable assignments first.
-        let vars = super::vars::resolve_ready(lines, &header)?;
+        let vars = super::vars::resolve_ready(doc, &header)?;
         if !vars.is_empty() {
             let wrapper = languages
                 .iter()
@@ -232,14 +232,14 @@ pub(crate) fn plan(
 
 /// `:org-babel-tangle` / `C-c C-v t`: the effects that write every target, or
 /// the one echo saying why nothing was written.
-pub(crate) fn tangle(lines: &[&str], file: Option<&str>, languages: &[Language]) -> Vec<Effect> {
+pub(crate) fn tangle(doc: &Parsed, file: Option<&str>, languages: &[Language]) -> Vec<Effect> {
     let warn = |text: String| {
         vec![Effect::Echo(EchoPayload {
             level: EchoLevel::Warn,
             text,
         })]
     };
-    let targets = match plan(lines, file, languages) {
+    let targets = match plan(doc, file, languages) {
         Ok(t) => t,
         Err(e) => return warn(e),
     };
@@ -361,9 +361,12 @@ mod tests {
     #[test]
     fn yes_is_the_files_stem_and_the_languages_ext() {
         let t = "#+begin_src python :tangle yes\nprint(1)\n#+end_src\n";
-        let p = plan(&lines(t), Some("/notes/setup.org"), &[]).unwrap();
+        let p = plan(&Parsed::new(&lines(t)), Some("/notes/setup.org"), &[]).unwrap();
         assert_eq!(p[0].path, "/notes/setup.py");
-        assert!(plan(&lines(t), None, &[]).is_err(), "no file, no stem");
+        assert!(
+            plan(&Parsed::new(&lines(t)), None, &[]).is_err(),
+            "no file, no stem"
+        );
     }
 
     #[test]
@@ -373,7 +376,7 @@ mod tests {
                  #+begin_src sh :tangle out.sh\ntwo\n#+end_src\n\
                  #+begin_src sh :tangle out.sh :padline no\nthree\n#+end_src\n\
                  #+begin_src sh\nnot tangled\n#+end_src\n";
-        let p = plan(&lines(t), Some("/n/a.org"), &[]).unwrap();
+        let p = plan(&Parsed::new(&lines(t)), Some("/n/a.org"), &[]).unwrap();
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].path, "/n/out.sh");
         assert_eq!(p[0].text, "#!/bin/sh\none\n\ntwo\nthree\n");
@@ -390,7 +393,7 @@ mod tests {
         assert_eq!(normalize("a/../../b"), "../b");
         let t = "#+begin_src sh :tangle ../bin/x.sh\nx\n#+end_src\n";
         assert_eq!(
-            plan(&lines(t), Some("/n/org/a.org"), &[]).unwrap()[0].path,
+            plan(&Parsed::new(&lines(t)), Some("/n/org/a.org"), &[]).unwrap()[0].path,
             "/n/bin/x.sh"
         );
     }
@@ -399,7 +402,7 @@ mod tests {
     fn a_file_wide_property_tangles_every_block() {
         let t = "#+PROPERTY: header-args :tangle all.sh\n\
                  #+begin_src sh\na\n#+end_src\n#+begin_src sh :tangle no\nb\n#+end_src\n";
-        let p = plan(&lines(t), Some("/n/a.org"), &[]).unwrap();
+        let p = plan(&Parsed::new(&lines(t)), Some("/n/a.org"), &[]).unwrap();
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].text, "a\n");
     }

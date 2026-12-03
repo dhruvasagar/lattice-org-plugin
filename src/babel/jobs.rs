@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use super::block::BlockKey;
+use super::block::{BlockKey, Parsed};
 use super::results::{format, insertion_edit, Collection, Insertion};
 use super::run::{claim_key, RunRequest, RUN_PREFIX};
 use super::vars::{prelude, value_of_result, Binding, Value};
@@ -501,7 +501,7 @@ fn place(request: &RunRequest, output: &[String]) -> Result<Option<Effect>, Stri
         .ok_or_else(|| "its buffer closed while it ran".to_string())?;
     let lines: Vec<&str> = text.lines().collect();
     let block = BlockKey::decode(&request.key)
-        .and_then(|k| k.find(&lines))
+        .and_then(|k| Parsed::new(&lines).find(&k).cloned())
         .ok_or_else(|| "the block changed while it ran".to_string())?;
     let body = format(&request.results, output, request.min_block, &request.lang);
     let Some(e) = insertion_edit(
@@ -549,8 +549,9 @@ pub(crate) fn running_signs(buffer: u64) -> Vec<GutterDecoration> {
         return Vec::new();
     };
     let lines: Vec<&str> = text.lines().collect();
+    let doc = Parsed::new(&lines);
     keys.iter()
-        .filter_map(|k| BlockKey::decode(k.strip_prefix(&prefix)?)?.find(&lines))
+        .filter_map(|k| doc.find(&BlockKey::decode(k.strip_prefix(&prefix)?)?))
         .map(|b| {
             GutterDecoration::Sign(GutterSign {
                 line: b.begin_line,

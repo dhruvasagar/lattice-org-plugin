@@ -1016,6 +1016,40 @@ async fn execute_buffer_asks_once_and_runs_in_order() {
     assert!(t.contains("#+RESULTS:\n: first\n"), "{t}");
 }
 
+/// Fifty blocks under headlines with drawers, `:noweb` on: planning asks
+/// about every block, so a plan that read the file per block runs org's
+/// instance out of fuel on the command or on the confirm's `y`, and every
+/// org key is quarantined. Read once, the whole batch plans and runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fifty_blocks_plan_and_run_without_running_out_of_fuel() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let mut doc = String::from("#+PROPERTY: header-args:sh :noweb yes\n");
+    for i in 0..50 {
+        if i % 5 == 0 {
+            doc.push_str(&format!(
+                "* Part {i}\n:PROPERTIES:\n:header-args+: :results output\n:END:\nSome prose.\n"
+            ));
+        }
+        doc.push_str(&format!(
+            "#+NAME: b{i}\n#+begin_src sh\necho {i}\n#+end_src\n\n"
+        ));
+    }
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "true");
+    let confirm = confirm_in(&ex(&mut editor, "org-babel-execute-buffer")).unwrap_or_else(|| {
+        panic!("one confirm, not: {:?}", last_echo(&editor));
+    });
+    assert_eq!(confirm.0, "Run 50 blocks (sh ×50)? (y/n)");
+    answer_yes(&mut editor, confirm);
+    settle(&mut editor, |e| {
+        text(e).matches("#+RESULTS: ").count() == 50
+    })
+    .await;
+    let t = text(&editor);
+    assert!(t.contains("#+RESULTS: b49\n: 49\n"), "{t}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn execute_subtree_runs_only_its_blocks() {
     require_component!();

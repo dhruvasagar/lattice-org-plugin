@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Fixed
+- **Running or tangling a file with many source blocks no longer stops org.**
+  Planning read the whole file again for every block, so on
+  `:org-babel-execute-buffer` (and again on the confirm's `y`) a file of a
+  dozen blocks used up org's allowance for one key, and every org key then
+  answered *plugin quarantined* until `:plugin-reload org`. Planning now
+  reads the file once: about 3.5 µs per block however large the file, down
+  from 88 µs per block at 50 blocks and 1.8 ms per block at 1,000.
 - **`org-capture-menu`'s arguments in the README** are the group's key and,
   optionally, the file to capture into. The README listed an internal marker
   first, and a plugin passing it got *no capture group `capture-group`*.

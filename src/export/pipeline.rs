@@ -38,7 +38,7 @@ use super::parse::{self, Context, Doc, ElementKind, FlatSection, Headline};
 use super::sink::{self, Sink};
 use super::targets::Targets;
 use super::Host;
-use crate::babel::block::BlockKey;
+use crate::babel::block::{BlockKey, Parsed};
 use crate::babel::results::{insertion_edit, Insertion};
 use crate::babel::run::RunRequest;
 use crate::lattice::plugin_host::host_services;
@@ -889,7 +889,8 @@ impl Run {
                         dir
                     }
                 });
-                match planning.step(&lines, self.request.buffer, self.id, base, count) {
+                let doc = Parsed::new(&lines);
+                match planning.step(&doc, self.request.buffer, self.id, base, count) {
                     Err(why) => Some(Step::Done(vec![echo(EchoLevel::Error, why)])),
                     Ok(true) => Some(Step::More),
                     Ok(false) => {
@@ -966,7 +967,8 @@ impl Run {
     /// the file.
     fn splice(&mut self, key: &str, body: &[String], insertion: Insertion) {
         let lines: Vec<&str> = self.text.lines().collect();
-        let Some(block) = BlockKey::decode(key).and_then(|k| k.find(&lines)) else {
+        let Some(block) = BlockKey::decode(key).and_then(|k| Parsed::new(&lines).find(&k).cloned())
+        else {
             return;
         };
         let Some(edit) = insertion_edit(&lines, self.text.ends_with('\n'), &block, body, insertion)
@@ -1384,14 +1386,12 @@ mod tests {
     /// `sh`'s fresh result for the block in `text` named `name`.
     fn ran(text: &str, name: &str, output: &str) -> Settled {
         let lines: Vec<&str> = text.lines().collect();
-        let block = crate::babel::block::src_blocks(&lines)
-            .into_iter()
-            .find(|b| b.name.as_deref() == Some(name))
-            .unwrap_or_else(|| panic!("no block {name}"));
+        let doc = Parsed::new(&lines);
+        let block = doc.named(name).unwrap_or_else(|| panic!("no block {name}"));
         let spec =
             crate::babel::results::ResultsSpec::parse(&[], false).unwrap_or_else(|e| panic!("{e}"));
         Settled::Ran {
-            key: BlockKey::of(&lines, &block).encode(),
+            key: doc.key(block).encode(),
             body: crate::babel::results::format(&spec, &[output.to_string()], 10, "sh"),
             insertion: Insertion::Replace,
         }

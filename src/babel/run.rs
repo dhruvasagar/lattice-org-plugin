@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::block::{BlockKey, SrcBlock};
+use super::block::{BlockKey, Parsed, SrcBlock};
 use super::results::{Collection, ResultsSpec};
 use super::vars::Binding;
 use super::wrappers::Wrapper;
@@ -112,17 +112,19 @@ pub(crate) fn label(block: &SrcBlock) -> String {
     }
 }
 
-/// Whether `block` already has a run in flight. Claims are matched by
-/// finding their block again, not by comparing keys: an unnamed block's key
-/// records the line it was on, and the user may have typed above it since.
-pub(crate) fn is_running(buffer: u32, lines: &[&str], block: &SrcBlock) -> bool {
+/// The `#+begin_src` lines of the blocks in `doc` with a run in flight.
+/// Claims are matched by finding their block again, not by comparing keys:
+/// an unnamed block's key records the line it was on, and the user may have
+/// typed above it since. One store listing for the whole plan.
+fn running(buffer: u32, doc: &Parsed) -> Vec<u32> {
     let prefix = buffer_prefix(buffer);
-    host_services::store_keys(&prefix).iter().any(|k| {
-        k.strip_prefix(&prefix)
-            .and_then(BlockKey::decode)
-            .and_then(|key| key.find(lines))
-            .is_some_and(|b| b.begin_line == block.begin_line)
-    })
+    host_services::store_keys(&prefix)
+        .iter()
+        .filter_map(|k| {
+            let key = BlockKey::decode(k.strip_prefix(&prefix)?)?;
+            doc.find(&key).map(|b| b.begin_line)
+        })
+        .collect()
 }
 
 fn number_option(name: &str, default: usize) -> usize {
@@ -160,7 +162,7 @@ pub(crate) struct Plan {
 /// cannot run. `scheduled` names the blocks running before it in the same
 /// chain, whose fresh results its `:var`s take.
 pub(crate) fn plan(
-    lines: &[&str],
+    doc: &Parsed,
     block: &SrcBlock,
     lang: &Language,
     scheduled: &[String],
@@ -174,7 +176,7 @@ pub(crate) fn plan(
             )
         })?),
     };
-    let header = super::block::effective_header_args(lines, block);
+    let header = doc.header(block);
     let mut spec = ResultsSpec::parse(&header.results(), wrapper.is_some())?;
     let fell_back = spec.collection == Collection::Value && wrapper.is_none();
     if fell_back {
@@ -182,7 +184,7 @@ pub(crate) fn plan(
     }
     // Resolved now, on the grammar seam, from the text the user sees: a bad
     // reference refuses before the confirm, and nothing runs.
-    let vars = super::vars::resolve(lines, &header, scheduled)?;
+    let vars = super::vars::resolve(doc, &header, scheduled)?;
     if !vars.is_empty() && wrapper.is_none() {
         return Err(format!(
             "org: {} cannot take `:var` — name its language in its org.babel.languages \
@@ -190,7 +192,7 @@ pub(crate) fn plan(
             lang.name
         ));
     }
-    let body = super::noweb::expand(lines, block, super::noweb::Context::Run)?;
+    let body = super::noweb::expand(doc, block, super::noweb::Context::Run)?;
     let session = session_of(&header, lang, wrapper)?;
     Ok(Plan {
         results: spec,
@@ -273,13 +275,14 @@ pub(crate) fn base_dir(doc: &Document) -> Option<String> {
 /// running. `Err` is the echo saying why not.
 pub(crate) fn check<'a>(
     buffer: u32,
-    lines: &[&str],
+    doc: &Parsed,
     blocks: &'a [SrcBlock],
 ) -> Result<Vec<(&'a SrcBlock, Language)>, Vec<Effect>> {
     if blocks.is_empty() {
         return Err(super::echo(EchoLevel::Info, "org: no source blocks here"));
     }
     let languages = super::languages().map_err(|e| super::echo(EchoLevel::Error, e))?;
+    let running = running(buffer, doc);
     let mut out = Vec::with_capacity(blocks.len());
     let mut scheduled = Vec::new();
     for block in blocks {
@@ -288,11 +291,11 @@ pub(crate) fn check<'a>(
         let Some(lang) = languages.iter().find(|l| l.name == block.lang) else {
             return Err(super::unconfigured(&block.lang));
         };
-        if let Err(e) = plan(lines, block, lang, &scheduled) {
+        if let Err(e) = plan(doc, block, lang, &scheduled) {
             return Err(super::echo(EchoLevel::Error, e));
         }
         scheduled.extend(block.name.clone());
-        if is_running(buffer, lines, block) {
+        if running.contains(&block.begin_line) {
             return Err(super::echo(
                 EchoLevel::Info,
                 format!(
@@ -342,20 +345,20 @@ pub(crate) fn tally(blocks: &[(&SrcBlock, Language)]) -> String {
 /// The keys of `blocks`, packed into the confirm's ONE argument: a confirm's
 /// arguments are cut to the yes-action's declared arity, and a block name
 /// cannot hold a newline, so one string with one key per line is lossless.
-pub(crate) fn pack(lines: &[&str], blocks: &[(&SrcBlock, Language)]) -> String {
+pub(crate) fn pack(doc: &Parsed, blocks: &[(&SrcBlock, Language)]) -> String {
     blocks
         .iter()
-        .map(|(b, _)| BlockKey::of(lines, b).encode())
+        .map(|(b, _)| doc.key(b).encode())
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// The blocks `packed` names, found again in `lines` as they are now — the
-/// user may have edited while the prompt was open — or `None` if any is gone.
-pub(crate) fn unpack(lines: &[&str], packed: &str) -> Option<Vec<SrcBlock>> {
+/// The blocks `packed` names, found again in `doc` as it is now — the user
+/// may have edited while the prompt was open — or `None` if any is gone.
+pub(crate) fn unpack(doc: &Parsed, packed: &str) -> Option<Vec<SrcBlock>> {
     packed
         .lines()
-        .map(|k| BlockKey::decode(k)?.find(lines))
+        .map(|k| doc.find(&BlockKey::decode(k)?).cloned())
         .collect()
 }
 
@@ -363,10 +366,9 @@ pub(crate) fn unpack(lines: &[&str], packed: &str) -> Option<Vec<SrcBlock>> {
 /// that has no `#+RESULTS:`, or that is in this run anyway, runs before the
 /// block naming it, and each block runs once. A cycle over names refuses the
 /// whole run before anything starts.
-pub(crate) fn expand(lines: &[&str], blocks: &[SrcBlock]) -> Result<Vec<SrcBlock>, String> {
+pub(crate) fn expand(doc: &Parsed, blocks: &[SrcBlock]) -> Result<Vec<SrcBlock>, String> {
     fn visit(
-        lines: &[&str],
-        all: &[SrcBlock],
+        doc: &Parsed,
         asked: &[SrcBlock],
         block: &SrcBlock,
         order: &mut Vec<SrcBlock>,
@@ -388,24 +390,22 @@ pub(crate) fn expand(lines: &[&str], blocks: &[SrcBlock]) -> Result<Vec<SrcBlock
             ));
         }
         path.push(block.clone());
-        let header = super::block::effective_header_args(lines, block);
-        for name in super::vars::references(&header) {
-            let Some(dep) = all.iter().find(|b| b.name.as_deref() == Some(&name)) else {
+        for name in super::vars::references(&doc.header(block)) {
+            let Some(dep) = doc.named(&name) else {
                 continue;
             };
             let in_run = asked.iter().any(|b| b.begin_line == dep.begin_line);
             if dep.results.is_none() || in_run {
-                visit(lines, all, asked, dep, order, path)?;
+                visit(doc, asked, dep, order, path)?;
             }
         }
         path.pop();
         order.push(block.clone());
         Ok(())
     }
-    let all = super::block::src_blocks(lines);
     let mut order = Vec::new();
     for b in blocks {
-        visit(lines, &all, blocks, b, &mut order, &mut Vec::new())?;
+        visit(doc, blocks, b, &mut order, &mut Vec::new())?;
     }
     Ok(order)
 }
@@ -414,36 +414,36 @@ pub(crate) fn expand(lines: &[&str], blocks: &[SrcBlock]) -> Result<Vec<SrcBlock
 /// What they need is run first, and asked about in the same question.
 pub(crate) fn confirm_or_start(
     buffer: u32,
-    lines: &[&str],
+    doc: &Parsed,
     blocks: &[SrcBlock],
     base: Option<&str>,
 ) -> Vec<Effect> {
-    let blocks = match expand(lines, blocks) {
+    let blocks = match expand(doc, blocks) {
         Ok(b) => b,
         Err(e) => return super::echo(EchoLevel::Error, e),
     };
-    let checked = match check(buffer, lines, &blocks) {
+    let checked = match check(buffer, doc, &blocks) {
         Ok(c) => c,
         Err(echo) => return echo,
     };
     if !crate::option_or("babel.confirm", "true").eq_ignore_ascii_case("true") {
-        return start(buffer, lines, &checked, base);
+        return start(buffer, doc, &checked, base);
     }
     vec![Effect::Confirm(ConfirmPayload {
         prompt: prompt(&checked),
         yes_action: super::RUN_CONFIRMED_NAME.to_string(),
         no_action: None,
-        args: Args::List(vec![ArgValue::String(pack(lines, &checked))]),
+        args: Args::List(vec![ArgValue::String(pack(doc, &checked))]),
     })]
 }
 
-/// The run of `block`, in `lang`, one of the blocks in `lines`: `scheduled`
+/// The run of `block`, in `lang`, one of the blocks in `doc`: `scheduled`
 /// names the blocks run before it in the same batch, whose fresh results
 /// its `:var`s take, and gains its name. A note for the user (a `value` run
 /// as output) goes to `notes`; `Err` is why it cannot run.
 pub(crate) fn request(
     buffer: u32,
-    lines: &[&str],
+    doc: &Parsed,
     block: &SrcBlock,
     lang: &Language,
     base: Option<&str>,
@@ -457,7 +457,7 @@ pub(crate) fn request(
         vars,
         body,
         session,
-    } = plan(lines, block, lang, scheduled)?;
+    } = plan(doc, block, lang, scheduled)?;
     scheduled.extend(block.name.clone());
     if fell_back && !VALUE_NOTED.with(|n| n.replace(true)) {
         notes.extend(super::echo(
@@ -469,13 +469,13 @@ pub(crate) fn request(
             ),
         ));
     }
-    let header = super::block::effective_header_args(lines, block);
+    let header = doc.header(block);
     let dir = header
         .get("dir")
         .map(|w| w.join(" ").trim_matches('"').to_string());
     Ok(RunRequest {
         buffer,
-        key: BlockKey::of(lines, block).encode(),
+        key: doc.key(block).encode(),
         label: label(block),
         command: lang.command.clone(),
         args: lang
@@ -503,7 +503,7 @@ pub(crate) fn request(
 /// after another.
 pub(crate) fn start(
     buffer: u32,
-    lines: &[&str],
+    doc: &Parsed,
     blocks: &[(&SrcBlock, Language)],
     base: Option<&str>,
 ) -> Vec<Effect> {
@@ -511,7 +511,7 @@ pub(crate) fn start(
     let mut notes = Vec::new();
     let mut scheduled = Vec::new();
     for (block, lang) in blocks {
-        match request(buffer, lines, block, lang, base, &mut scheduled, &mut notes) {
+        match request(buffer, doc, block, lang, base, &mut scheduled, &mut notes) {
             Ok(r) => batch.push(r),
             Err(e) => return super::echo(EchoLevel::Error, e),
         }
@@ -583,11 +583,8 @@ mod tests {
             .collect()
     }
 
-    fn named(lines: &[&str], name: &str) -> SrcBlock {
-        src_blocks(lines)
-            .into_iter()
-            .find(|b| b.name.as_deref() == Some(name))
-            .unwrap()
+    fn named(doc: &Parsed, name: &str) -> SrcBlock {
+        doc.named(name).unwrap().clone()
     }
 
     #[test]
@@ -596,10 +593,11 @@ mod tests {
                    #+NAME: b\n#+begin_src sh :var x=a\nx\n#+end_src\n\
                    #+NAME: c\n#+begin_src sh :var y=b z=a\nx\n#+end_src\n";
         let lines: Vec<&str> = doc.lines().collect();
-        let order = expand(&lines, &[named(&lines, "c")]).unwrap();
+        let doc = Parsed::new(&lines);
+        let order = expand(&doc, &[named(&doc, "c")]).unwrap();
         assert_eq!(names(&order), ["a", "b", "c"]);
         // The whole buffer: `a` and `b` are in the run already, and run once.
-        let order = expand(&lines, &src_blocks(&lines)).unwrap();
+        let order = expand(&doc, &doc.blocks).unwrap();
         assert_eq!(names(&order), ["a", "b", "c"]);
     }
 
@@ -608,10 +606,8 @@ mod tests {
         let doc = "#+NAME: a\n#+begin_src sh\nx\n#+end_src\n\n#+RESULTS: a\n: 1\n\n\
                    #+NAME: b\n#+begin_src sh :var x=a\nx\n#+end_src\n";
         let lines: Vec<&str> = doc.lines().collect();
-        assert_eq!(
-            names(&expand(&lines, &[named(&lines, "b")]).unwrap()),
-            ["b"]
-        );
+        let doc = Parsed::new(&lines);
+        assert_eq!(names(&expand(&doc, &[named(&doc, "b")]).unwrap()), ["b"]);
     }
 
     #[test]
@@ -619,8 +615,9 @@ mod tests {
         let doc = "#+NAME: b\n#+begin_src sh :var x=a\nx\n#+end_src\n\
                    #+NAME: a\n#+begin_src sh\nx\n#+end_src\n\n#+RESULTS: a\n: old\n";
         let lines: Vec<&str> = doc.lines().collect();
+        let doc = Parsed::new(&lines);
         assert_eq!(
-            names(&expand(&lines, &src_blocks(&lines)).unwrap()),
+            names(&expand(&doc, &doc.blocks).unwrap()),
             ["a", "b"],
             "`a` runs in this run anyway, so `b` takes its fresh result"
         );
@@ -631,7 +628,8 @@ mod tests {
         let doc = "#+NAME: a\n#+begin_src sh :var x=b\nx\n#+end_src\n\
                    #+NAME: b\n#+begin_src sh :var y=a\nx\n#+end_src\n";
         let lines: Vec<&str> = doc.lines().collect();
-        let e = expand(&lines, &[named(&lines, "a")]).unwrap_err();
+        let doc = Parsed::new(&lines);
+        let e = expand(&doc, &[named(&doc, "a")]).unwrap_err();
         assert!(e.contains("a → b → a"), "{e}");
         assert!(e.contains("nothing ran"), "{e}");
     }
@@ -654,12 +652,8 @@ mod tests {
     ) -> Result<Option<(String, Vec<String>)>, String> {
         let text = format!("#+begin_src {} {header}\nx\n#+end_src\n", lang.name);
         let lines: Vec<&str> = text.lines().collect();
-        let block = super::super::block::src_blocks(&lines).remove(0);
-        session_of(
-            &super::super::block::effective_header_args(&lines, &block),
-            lang,
-            value,
-        )
+        let doc = Parsed::new(&lines);
+        session_of(&doc.header(&doc.blocks[0]), lang, value)
     }
 
     #[test]
@@ -731,16 +725,17 @@ mod tests {
     fn packed_keys_find_their_blocks_after_an_edit_above() {
         let text = "#+begin_src sh\nx\n#+end_src\n#+begin_src sh\nx\n#+end_src\n";
         let l: Vec<&str> = text.lines().collect();
-        let blocks = src_blocks(&l);
-        let checked: Vec<_> = blocks.iter().map(|b| (b, lang("sh"))).collect();
-        let packed = pack(&l, &checked);
+        let doc = Parsed::new(&l);
+        let checked: Vec<_> = doc.blocks.iter().map(|b| (b, lang("sh"))).collect();
+        let packed = pack(&doc, &checked);
         let moved = format!("new\n{text}");
         let l2: Vec<&str> = moved.lines().collect();
-        let found = unpack(&l2, &packed).unwrap();
+        let doc2 = Parsed::new(&l2);
+        let found = unpack(&doc2, &packed).unwrap();
         assert_eq!(
             found.iter().map(|b| b.begin_line).collect::<Vec<_>>(),
             [1, 4]
         );
-        assert!(unpack(&l2, "n:gone").is_none());
+        assert!(unpack(&doc2, "n:gone").is_none());
     }
 }

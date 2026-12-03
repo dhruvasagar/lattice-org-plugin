@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::block::{keyword_value, src_blocks, unescape, SrcBlock};
+use super::block::{unescape, Parsed, SrcBlock};
 use super::header_args::HeaderArgs;
 use super::wrappers::Wrapper;
 
@@ -201,10 +201,9 @@ pub(crate) fn value_of_result(body: &[&str]) -> Value {
 }
 
 /// The table under the `#+NAME: name` line, when one is there.
-fn named_table(lines: &[&str], name: &str) -> Option<Value> {
-    let at = lines
-        .iter()
-        .position(|l| keyword_value(l, "name") == Some(name))?;
+fn named_table(doc: &Parsed, name: &str) -> Option<Value> {
+    let lines = doc.lines;
+    let at = doc.name_line(name)?;
     // Other affiliated keywords (`#+CAPTION:`, `#+ATTR_…`) may sit between.
     let first = (at + 1..lines.len()).find(|&i| !lines[i].trim_start().starts_with("#+"))?;
     lines[first]
@@ -214,16 +213,11 @@ fn named_table(lines: &[&str], name: &str) -> Option<Value> {
 }
 
 /// What `value` (the right of one `name=value`) means.
-fn resolve_one(
-    lines: &[&str],
-    blocks: &[SrcBlock],
-    scheduled: &[String],
-    value: &str,
-) -> Result<Binding, String> {
+fn resolve_one(doc: &Parsed, scheduled: &[String], value: &str) -> Result<Binding, String> {
     if is_reference(value) && scheduled.iter().any(|s| s == value) {
         return Ok(Binding::After(value.to_string()));
     }
-    resolve_literal(lines, blocks, value).map(Binding::Ready)
+    resolve_literal(doc, value).map(Binding::Ready)
 }
 
 /// Whether `value` (the right of one `name=value`) is a reference, not a
@@ -241,7 +235,7 @@ pub(crate) fn references(header: &HeaderArgs) -> Vec<String> {
         .collect()
 }
 
-fn resolve_literal(lines: &[&str], blocks: &[SrcBlock], value: &str) -> Result<Value, String> {
+fn resolve_literal(doc: &Parsed, value: &str) -> Result<Value, String> {
     if let Some(s) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
         let mut out = String::new();
         let mut chars = s.chars();
@@ -262,25 +256,24 @@ fn resolve_literal(lines: &[&str], blocks: &[SrcBlock], value: &str) -> Result<V
              file) is not supported"
         ));
     }
-    if let Some(block) = blocks.iter().find(|b| b.name.as_deref() == Some(value)) {
-        return result_value(lines, block).ok_or_else(|| {
+    if let Some(block) = doc.named(value) {
+        return result_value(doc.lines, block).ok_or_else(|| {
             format!("org: the block `{value}` has no result yet — run it first (`C-c C-c` in it)")
         });
     }
-    named_table(lines, value)
+    named_table(doc, value)
         .ok_or_else(|| format!("org: `:var` names `{value}`, and nothing here is named that"))
 }
 
-/// The variables a block's `header` declares, resolved against `lines`, in
+/// The variables a block's `header` declares, resolved against `doc`, in
 /// order. A name bound at two levels takes the innermost binding (the
 /// block's over its headline's over the file's), in the outer one's place.
 /// A reference to a block in `scheduled` waits for that block's run.
 pub(crate) fn resolve(
-    lines: &[&str],
+    doc: &Parsed,
     header: &HeaderArgs,
     scheduled: &[String],
 ) -> Result<Vec<(String, Binding)>, String> {
-    let blocks = src_blocks(lines);
     let mut out: Vec<(String, Binding)> = Vec::new();
     for a in assignments(header) {
         let Some((name, value)) = a.split_once('=') else {
@@ -289,7 +282,7 @@ pub(crate) fn resolve(
         if !identifier(name) {
             return Err(format!("org: `:var {name}` is not a variable name"));
         }
-        let value = resolve_one(lines, &blocks, scheduled, value)?;
+        let value = resolve_one(doc, scheduled, value)?;
         match out.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => slot.1 = value,
             None => out.push((name.to_string(), value)),
@@ -301,10 +294,10 @@ pub(crate) fn resolve(
 /// [`resolve`] outside a chain, as a tangle reads its blocks: with nothing
 /// scheduled before, every reference is read from the file.
 pub(crate) fn resolve_ready(
-    lines: &[&str],
+    doc: &Parsed,
     header: &HeaderArgs,
 ) -> Result<Vec<(String, Value)>, String> {
-    Ok(resolve(lines, header, &[])?
+    Ok(resolve(doc, header, &[])?
         .into_iter()
         .filter_map(|(n, b)| match b {
             Binding::Ready(v) => Some((n, v)),
@@ -395,16 +388,13 @@ pub(crate) fn prelude(wrapper: Wrapper, vars: &[(String, Value)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::block::effective_header_args;
     use super::*;
 
     fn vars_of(doc: &str) -> Result<Vec<(String, Value)>, String> {
         let lines: Vec<&str> = doc.lines().collect();
-        let block = src_blocks(&lines)
-            .into_iter()
-            .find(|b| b.name.as_deref() == Some("main"))
-            .expect("a block named main");
-        resolve(&lines, &effective_header_args(&lines, &block), &[]).map(|v| {
+        let doc = Parsed::new(&lines);
+        let block = doc.named("main").expect("a block named main");
+        resolve(&doc, &doc.header(block), &[]).map(|v| {
             v.into_iter()
                 .map(|(n, b)| match b {
                     Binding::Ready(v) => (n, v),
@@ -419,11 +409,12 @@ mod tests {
         let doc = "#+NAME: a\n#+begin_src sh\nx\n#+end_src\n\n#+RESULTS: a\n: old\n\n\
                    #+NAME: main\n#+begin_src sh :var x=a y=2\nx\n#+end_src\n";
         let lines: Vec<&str> = doc.lines().collect();
-        let main = src_blocks(&lines).pop().unwrap();
-        let header = effective_header_args(&lines, &main);
+        let doc = Parsed::new(&lines);
+        let main = doc.named("main").unwrap();
+        let header = doc.header(main);
         assert_eq!(references(&header), vec!["a".to_string()]);
         assert_eq!(
-            resolve(&lines, &header, &["a".to_string()]).unwrap()[0].1,
+            resolve(&doc, &header, &["a".to_string()]).unwrap()[0].1,
             Binding::After("a".to_string()),
             "a fresh run, not the old result"
         );

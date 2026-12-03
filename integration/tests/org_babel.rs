@@ -1805,6 +1805,110 @@ fn on_disk(path: &std::path::Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
+/// Wait for the tangle's answer. A tangle is planned in the background and
+/// always ends in an echo naming it, posted after its writes, so once the
+/// echo shows every file it wrote is on disk.
+async fn tangled(editor: &mut Editor) {
+    settle(editor, |e| {
+        last_echo(e).is_some_and(|t| t.contains("tangle"))
+    })
+    .await;
+}
+
+/// Fifty blocks into ten files, from the key: planned and written in the
+/// background, with no key pressed after the chord.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fifty_blocks_tangle_into_ten_files_in_the_background() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc: String = (0..50)
+        .map(|i| {
+            format!(
+                "#+begin_src sh :tangle f{}.sh\necho {i}\n#+end_src\n",
+                i % 10
+            )
+        })
+        .collect();
+    let (mut editor, _loader) = tangle_editor(base.path(), &doc).await;
+    press(&mut editor, "<C-c><C-v>t");
+    tangled(&mut editor).await;
+    assert_eq!(
+        last_echo(&editor).as_deref(),
+        Some("org: tangled 50 blocks to 10 files")
+    );
+    for f in 0..10 {
+        let want: Vec<String> = (0..5).map(|k| format!("echo {}\n", f + 10 * k)).collect();
+        assert_eq!(
+            on_disk(&base.path().join(format!("f{f}.sh"))),
+            want.join("\n")
+        );
+    }
+}
+
+/// `:org-babel-cancel` stops runs; a tangle planning beside it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_leaves_a_tangle_to_finish() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = format!(
+        "#+PROPERTY: header-args :tangle all.sh\n{}",
+        large_doc(1_000, 15)
+    );
+    let (mut editor, _loader) = tangle_editor(base.path(), &doc).await;
+    ex(&mut editor, "org-babel-tangle");
+    ex(&mut editor, "org-babel-cancel");
+    tangled(&mut editor).await;
+    assert_eq!(
+        last_echo(&editor).as_deref(),
+        Some("org: tangled 1000 blocks to 1 file")
+    );
+}
+
+/// The grants of 450 targets are asked a batch at a time, and every one
+/// before any file is written: the last refused, none is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_after_hundreds_of_targets_writes_nothing() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = elsewhere.path().join("x.sh");
+    let mut doc: String = (0..449)
+        .map(|i| format!("#+begin_src sh :tangle t{i}.sh\necho {i}\n#+end_src\n"))
+        .collect();
+    doc.push_str(&format!(
+        "#+begin_src sh :tangle {}\nlast\n#+end_src\n",
+        outside.display()
+    ));
+    let (mut editor, _loader) = tangle_editor(base.path(), &doc).await;
+    ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
+    let echo = last_echo(&editor).unwrap_or_default();
+    assert!(echo.contains("nothing tangled"), "{echo}");
+    assert!(!base.path().join("t0.sh").exists(), "all or nothing");
+    assert!(!outside.exists());
+}
+
+/// A 20,000-line file of 1,000 blocks tangles. Read and planned on the key,
+/// the read alone was more than the key's fuel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twenty_thousand_line_file_tangles_in_steps() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = format!(
+        "#+PROPERTY: header-args :tangle all.sh\n{}",
+        large_doc(1_000, 15)
+    );
+    let (mut editor, _loader) = tangle_editor(base.path(), &doc).await;
+    ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
+    assert_eq!(
+        last_echo(&editor).as_deref(),
+        Some("org: tangled 1000 blocks to 1 file")
+    );
+    let want: Vec<String> = (0..1_000).map(|i| format!("echo {i}\n")).collect();
+    assert_eq!(on_disk(&base.path().join("all.sh")), want.join("\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tangle_yes_names_the_file_after_the_org_file() {
     require_component!();
@@ -1812,6 +1916,7 @@ async fn tangle_yes_names_the_file_after_the_org_file() {
     let doc = "#+begin_src python :tangle yes\nprint(1)\n#+end_src\n";
     let (mut editor, _loader) = tangle_editor(base.path(), doc).await;
     ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
     assert_eq!(on_disk(&base.path().join("notes.py")), "print(1)\n");
     assert_eq!(
         last_echo(&editor).as_deref(),
@@ -1828,6 +1933,7 @@ async fn blocks_to_one_file_concatenate_in_order() {
                #+begin_src sh :tangle out.sh\necho two\n#+end_src\n";
     let (mut editor, _loader) = tangle_editor(base.path(), doc).await;
     ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
     assert_eq!(
         on_disk(&base.path().join("out.sh")),
         "echo one\n\necho two\n"
@@ -1847,6 +1953,7 @@ async fn padline_no() {
                #+begin_src sh :tangle out.sh :padline no\nb\n#+end_src\n";
     let (mut editor, _loader) = tangle_editor(base.path(), doc).await;
     ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
     assert_eq!(on_disk(&base.path().join("out.sh")), "a\nb\n");
 }
 
@@ -1859,6 +1966,7 @@ async fn shebang_sets_the_executable_bit() {
     let doc = "#+begin_src sh :tangle run.sh :shebang \"#!/bin/sh\"\necho hi\n#+end_src\n";
     let (mut editor, _loader) = tangle_editor(base.path(), doc).await;
     ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
     let target = base.path().join("run.sh");
     assert_eq!(on_disk(&target), "#!/bin/sh\necho hi\n");
 
@@ -1893,6 +2001,7 @@ async fn one_disallowed_target_writes_nothing() {
     );
     let (mut editor, _loader) = tangle_editor(base.path(), &doc).await;
     ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
     assert!(!base.path().join("inside.sh").exists(), "all or nothing");
     assert!(!outside.exists());
     let echo = last_echo(&editor).unwrap_or_default();
@@ -1916,6 +2025,7 @@ async fn tangle_into_an_open_buffer_is_undoable() {
     editor.publish_render_state();
 
     ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
     assert_eq!(on_disk(&target), "new\n");
 
     let _ = editor.activate_buffer(opened);
@@ -1939,6 +2049,7 @@ async fn file_wide_property_tangle_applies() {
                #+begin_src sh\nb\n#+end_src\n";
     let (mut editor, _loader) = tangle_editor(base.path(), doc).await;
     press(&mut editor, "<C-c><C-v>t");
+    tangled(&mut editor).await;
     assert_eq!(on_disk(&base.path().join("all.sh")), "a\n\nb\n");
 }
 
@@ -2215,6 +2326,7 @@ async fn noweb_tangle_expands_only_when_tangling() {
                #+begin_src sh :noweb tangle :tangle out.sh\necho \"<<x>>\"\n#+end_src\n";
     let (mut editor, _loader) = noweb_editor(base.path(), doc).await;
     ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
     assert_eq!(
         std::fs::read_to_string(base.path().join("out.sh")).unwrap(),
         "echo \"echo x\"\n",
@@ -2268,6 +2380,7 @@ async fn tangle_writes_a_blocks_vars_ahead_of_it() {
     )
     .await;
     ex(&mut editor, "org-babel-tangle");
+    tangled(&mut editor).await;
     assert_eq!(
         std::fs::read_to_string(base.path().join("notes.py")).unwrap(),
         "n = 5\nrows = [[\"web\",1]]\nprint(n, rows)\n"
@@ -2495,6 +2608,7 @@ async fn a_block_cannot_tangle_into_its_own_file() {
         );
         let (mut editor, _loader) = tangle_editor(base.path(), &doc).await;
         ex(&mut editor, "org-babel-tangle");
+        tangled(&mut editor).await;
         let echo = last_echo(&editor).unwrap_or_default();
         assert!(echo.contains("the file it is in"), "{header}: {echo}");
         assert_eq!(text(&editor), doc, "{header}: the document is untouched");

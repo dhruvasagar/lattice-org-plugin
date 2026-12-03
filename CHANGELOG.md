@@ -12,7 +12,10 @@
   elsewhere in the file is searched for in the background, as is a result
   longer than the 8,192 lines the key reads. `:org-babel-cancel` stops
   the runs in the background too, and says what it stopped a moment
-  later. `C-c C-v t` follows in the next change.
+  later. `C-c C-v t` and `:org-babel-tangle` plan the files in the
+  background as well and write them a moment later; a 20,000-line file of
+  1,000 blocks, more than the key could read, is tested to tangle.
+  `:org-babel-cancel` stops runs, not a tangle.
 
 ### Fixed
 - **Running or tangling a file with many source blocks no longer stops org.**

@@ -136,118 +136,158 @@ fn target_path(
     }
 }
 
-/// The files the blocks in `doc` tangle to, in the order they first
-/// appear, or why the tangle cannot be planned.
+/// A target as its blocks are planned into it.
+#[derive(Debug)]
+struct Building {
+    path: String,
+    shebang: Option<String>,
+    parts: Vec<(bool, String)>,
+    notes: Vec<String>,
+}
+
+/// The files a tangle writes, planned a batch of blocks at a time: the
+/// events seam plans a large file's blocks over several calls, as it does a
+/// run's.
 ///
 /// Babel's layout: a target's blocks in document order, a blank line between
 /// two blocks unless the later one says `:padline no`, every block ending
 /// in a newline, and the first `:shebang` among its blocks as line one.
+#[derive(Debug, Default)]
+pub(crate) struct Planning {
+    targets: Vec<Building>,
+    /// The bytes of code planned so far: noweb can make a block's tangled
+    /// body far larger than the block, so a step is bounded by this too.
+    bytes: usize,
+}
+
+impl Planning {
+    /// Plan `blocks`, the next of `doc`'s in document order, or say why the
+    /// tangle cannot be planned.
+    pub(crate) fn step(
+        &mut self,
+        doc: &Parsed,
+        blocks: &[SrcBlock],
+        file: Option<&str>,
+        languages: &[Language],
+    ) -> Result<(), String> {
+        for block in blocks {
+            let header = doc.header(block);
+            let Some(value) = word(&header, "tangle") else {
+                continue;
+            };
+            if value.eq_ignore_ascii_case("no") {
+                continue;
+            }
+            let path = target_path(&value, block, file, languages)?;
+            let padline = !word(&header, "padline").is_some_and(|p| p.eq_ignore_ascii_case("no"));
+            let shebang = word(&header, "shebang");
+            let i = match self.targets.iter().position(|t| t.path == path) {
+                Some(i) => i,
+                None => {
+                    self.targets.push(Building {
+                        path,
+                        shebang: None,
+                        parts: Vec::new(),
+                        notes: Vec::new(),
+                    });
+                    self.targets.len() - 1
+                }
+            };
+            let t = &mut self.targets[i];
+            if t.shebang.is_none() {
+                t.shebang = shebang;
+            }
+            let mut body = super::noweb::expand(doc, block, super::noweb::Context::Tangle)?;
+            // `:var` goes into the file as the run would set it, as babel's
+            // `org-babel-expand-body` writes it: readable assignments first.
+            let vars = super::vars::resolve_ready(doc, &header)?;
+            if !vars.is_empty() {
+                let wrapper = languages
+                    .iter()
+                    .find(|l| l.name == block.lang)
+                    .and_then(|l| l.value.as_deref())
+                    .and_then(super::wrappers::Wrapper::named);
+                match wrapper {
+                    Some(w) => body = format!("{}{body}", super::vars::prelude(w, &vars)),
+                    None => t.notes.push(format!(
+                        "org: {}'s `:var` is not in it — {} names no `value` in \
+                         org.babel.languages",
+                        t.path, block.lang
+                    )),
+                }
+            }
+            self.bytes += body.len();
+            t.parts.push((padline, body));
+        }
+        Ok(())
+    }
+
+    /// The bytes of code planned so far.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The targets, in the order they first appear.
+    pub(crate) fn finish(self) -> Vec<Target> {
+        self.targets
+            .into_iter()
+            .map(|t| {
+                let mut text = String::new();
+                if let Some(s) = &t.shebang {
+                    text.push_str(s);
+                    text.push('\n');
+                }
+                for (i, (padline, body)) in t.parts.iter().enumerate() {
+                    if i > 0 && *padline {
+                        text.push('\n');
+                    }
+                    text.push_str(body);
+                    if !body.ends_with('\n') {
+                        text.push('\n');
+                    }
+                }
+                Target {
+                    path: t.path,
+                    text,
+                    blocks: t.parts.len(),
+                    executable: t.shebang.is_some(),
+                    notes: t.notes,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The files the blocks in `doc` tangle to, in the order they first
+/// appear, or why the tangle cannot be planned: [`Planning`] in one step.
+#[cfg(test)]
 pub(crate) fn plan(
     doc: &Parsed,
     file: Option<&str>,
     languages: &[Language],
 ) -> Result<Vec<Target>, String> {
-    struct Building {
-        path: String,
-        shebang: Option<String>,
-        parts: Vec<(bool, String)>,
-        notes: Vec<String>,
-    }
-    let mut targets: Vec<Building> = Vec::new();
-    for block in &doc.blocks {
-        let header = doc.header(block);
-        let Some(value) = word(&header, "tangle") else {
-            continue;
-        };
-        if value.eq_ignore_ascii_case("no") {
-            continue;
-        }
-        let path = target_path(&value, block, file, languages)?;
-        let padline = !word(&header, "padline").is_some_and(|p| p.eq_ignore_ascii_case("no"));
-        let shebang = word(&header, "shebang");
-        let i = match targets.iter().position(|t| t.path == path) {
-            Some(i) => i,
-            None => {
-                targets.push(Building {
-                    path,
-                    shebang: None,
-                    parts: Vec::new(),
-                    notes: Vec::new(),
-                });
-                targets.len() - 1
-            }
-        };
-        let t = &mut targets[i];
-        if t.shebang.is_none() {
-            t.shebang = shebang;
-        }
-        let mut body = super::noweb::expand(doc, block, super::noweb::Context::Tangle)?;
-        // `:var` goes into the file as the run would set it, as babel's
-        // `org-babel-expand-body` writes it: readable assignments first.
-        let vars = super::vars::resolve_ready(doc, &header)?;
-        if !vars.is_empty() {
-            let wrapper = languages
-                .iter()
-                .find(|l| l.name == block.lang)
-                .and_then(|l| l.value.as_deref())
-                .and_then(super::wrappers::Wrapper::named);
-            match wrapper {
-                Some(w) => body = format!("{}{body}", super::vars::prelude(w, &vars)),
-                None => t.notes.push(format!(
-                    "org: {}'s `:var` is not in it — {} names no `value` in \
-                     org.babel.languages",
-                    t.path, block.lang
-                )),
-            }
-        }
-        t.parts.push((padline, body));
-    }
-    Ok(targets
-        .into_iter()
-        .map(|t| {
-            let mut text = String::new();
-            if let Some(s) = &t.shebang {
-                text.push_str(s);
-                text.push('\n');
-            }
-            for (i, (padline, body)) in t.parts.iter().enumerate() {
-                if i > 0 && *padline {
-                    text.push('\n');
-                }
-                text.push_str(body);
-                if !body.ends_with('\n') {
-                    text.push('\n');
-                }
-            }
-            Target {
-                path: t.path,
-                text,
-                blocks: t.parts.len(),
-                executable: t.shebang.is_some(),
-                notes: t.notes,
-            }
-        })
-        .collect())
+    let mut planning = Planning::default();
+    planning.step(doc, &doc.blocks, file, languages)?;
+    Ok(planning.finish())
 }
 
-/// `:org-babel-tangle` / `C-c C-v t`: the effects that write every target, or
-/// the one echo saying why nothing was written.
-pub(crate) fn tangle(doc: &Parsed, file: Option<&str>, languages: &[Language]) -> Vec<Effect> {
-    let warn = |text: String| {
-        vec![Effect::Echo(EchoPayload {
-            level: EchoLevel::Warn,
-            text,
-        })]
-    };
-    let targets = match plan(doc, file, languages) {
-        Ok(t) => t,
-        Err(e) => return warn(e),
-    };
+/// The one echo of a tangle that writes nothing, saying why.
+pub(crate) fn refused(text: String) -> Vec<Effect> {
+    vec![Effect::Echo(EchoPayload {
+        level: EchoLevel::Warn,
+        text,
+    })]
+}
+
+/// What can refuse a planned tangle (of the file at `file`) without asking
+/// the host: no target at all, or a target that is the file itself.
+pub(crate) fn precheck(targets: &[Target], file: Option<&str>) -> Result<(), Vec<Effect>> {
+    let warn = |text| Err(refused(text));
     if targets.is_empty() {
-        return vec![Effect::Echo(EchoPayload {
+        return Err(vec![Effect::Echo(EchoPayload {
             level: EchoLevel::Info,
             text: "org: no source block here has a `:tangle`".to_string(),
-        })];
+        })]);
     }
     // A target that IS this file would replace the document being tangled
     // with one block's code (`#+begin_src org :tangle yes` names exactly
@@ -261,30 +301,43 @@ pub(crate) fn tangle(doc: &Parsed, file: Option<&str>, languages: &[Language]) -
             ));
         }
     }
-    // All or nothing: one refusal and no file is touched, so a tangle never
-    // leaves half its outputs from this run and half from the last.
-    for t in &targets {
-        if let Err(reason) = host_services::can_write_file(&t.path) {
-            return warn(format!(
-                "org: nothing tangled — {}: {reason}. A directory outside org.directory \
-                 goes in org.babel.tangle-directories",
-                t.path
-            ));
-        }
-    }
+    Ok(())
+}
+
+/// Whether `target` may be written, asked of the host. Every target is asked
+/// before any is written: one refusal and no file is touched, so a tangle
+/// never leaves half its outputs from this run and half from the last.
+pub(crate) fn check_grant(target: &Target) -> Result<(), Vec<Effect>> {
+    host_services::can_write_file(&target.path).map_err(|reason| {
+        refused(format!(
+            "org: nothing tangled — {}: {reason}. A directory outside org.directory goes in \
+             org.babel.tangle-directories",
+            target.path
+        ))
+    })
+}
+
+/// `:org-babel-tangle` / `C-c C-v t`, once its `targets` have passed
+/// [`precheck`] and [`check_grant`]: the effects that write every target,
+/// and the echo.
+pub(crate) fn write(targets: Vec<Target>) -> Vec<Effect> {
     let mut effects = Vec::new();
     let mut notes = Vec::new();
-    for t in &targets {
-        notes.extend(t.notes.iter().cloned());
+    let (count, blocks) = (
+        targets.len(),
+        targets.iter().map(|t| t.blocks).sum::<usize>(),
+    );
+    for t in targets {
+        notes.extend(t.notes);
         if t.executable {
             if let Err(e) = host_services::store_put(&chmod_key(&t.path), t.path.as_bytes()) {
                 notes.push(format!("org: {} will not be made executable: {e}", t.path));
             }
         }
         effects.push(Effect::WriteToFile(WriteToFilePayload {
-            path: t.path.clone(),
+            path: t.path,
             anchor: FileAnchor::Whole,
-            text: t.text.clone(),
+            text: t.text,
             cut: None,
             // Babel's `:mkdirp` is off by default, and a missing directory is
             // more often a typo than a wish.
@@ -294,7 +347,6 @@ pub(crate) fn tangle(doc: &Parsed, file: Option<&str>, languages: &[Language]) -
             save: true,
         }));
     }
-    let blocks: usize = targets.iter().map(|t| t.blocks).sum();
     let plural = |n: usize, one: &str| {
         if n == 1 {
             one.to_string()
@@ -307,8 +359,8 @@ pub(crate) fn tangle(doc: &Parsed, file: Option<&str>, languages: &[Language]) -
         text: format!(
             "org: tangled {blocks} {} to {} {}",
             plural(blocks, "block"),
-            targets.len(),
-            plural(targets.len(), "file")
+            count,
+            plural(count, "file")
         ),
     }));
     effects.extend(notes.into_iter().map(|text| {
@@ -384,6 +436,30 @@ mod tests {
         assert!(p[0].executable);
         assert_eq!(p[1].path, "/n/other.sh");
         assert!(!p[1].executable);
+    }
+
+    /// The tangle the events seam plans a batch of blocks at a time is the
+    /// tangle planned in one: every batch size, over targets that interleave,
+    /// a shebang that comes late, padlines and a noweb reference.
+    #[test]
+    fn the_plan_in_steps_is_the_plan_in_one() {
+        let t = "#+begin_src sh :tangle out.sh\none\n#+end_src\n\
+                 #+NAME: part\n#+begin_src sh\nshared\n#+end_src\n\
+                 #+begin_src sh :tangle other.sh :noweb yes\n<<part>>\n#+end_src\n\
+                 #+begin_src sh :tangle out.sh :shebang \"#!/bin/sh\"\ntwo\n#+end_src\n\
+                 #+begin_src sh :tangle out.sh :padline no\nthree\n#+end_src\n\
+                 #+begin_src sh :tangle other.sh\ny\n#+end_src\n";
+        let l = lines(t);
+        let doc = Parsed::new(&l);
+        let whole = plan(&doc, Some("/n/a.org"), &[]).unwrap();
+        assert_eq!(whole.len(), 2);
+        for size in 1..=doc.blocks.len() {
+            let mut planning = Planning::default();
+            for batch in doc.blocks.chunks(size) {
+                planning.step(&doc, batch, Some("/n/a.org"), &[]).unwrap();
+            }
+            assert_eq!(planning.finish(), whole, "batches of {size}");
+        }
     }
 
     #[test]

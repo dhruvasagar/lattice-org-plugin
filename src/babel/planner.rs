@@ -61,6 +61,11 @@ const CLAIMS_READ: usize = 1_000;
 /// budget with room for bodies larger than most.
 const PLAN_BLOCKS: usize = 200;
 
+/// The most code a tangle step plans, on top of [`PLAN_BLOCKS`]: a noweb
+/// reference can make one block's tangled body far larger than the block,
+/// and building it costs fuel by the byte.
+const TANGLE_BYTES: usize = 1 << 20;
+
 /// The buffer as the plan read it, and its lines, borrowed from it.
 mod text {
     self_cell::self_cell!(
@@ -191,6 +196,20 @@ enum Stage {
         scheduled: Vec<String>,
         notes: Vec<Effect>,
     },
+    /// Planning a tangle's targets from `index.blocks[next..]`.
+    Tangle {
+        index: Index,
+        next: usize,
+        planning: super::tangle::Planning,
+        file: Option<String>,
+        languages: Vec<Language>,
+    },
+    /// Asking whether each of a tangle's targets may be written, from
+    /// `targets[checked..]`, then writing them all in one post.
+    TangleCheck {
+        targets: Vec<super::tangle::Target>,
+        checked: usize,
+    },
     /// Claiming `batch[..claimed]`, then starting the run. A claim is a
     /// write to the plugin store, which is not free in fuel or in time.
     /// `recheck` reads the running blocks again first, when a plan has
@@ -298,15 +317,16 @@ pub(crate) fn on_step(payload: &[u8]) {
     }
 }
 
-/// `:org-babel-cancel`: the plans of `buffer` stop, so none starts a run
-/// after the cancel, and the claims of one claiming are let go. How many
-/// plans stopped, and how many blocks they had claimed.
+/// `:org-babel-cancel`: the run plans of `buffer` stop, so none starts a
+/// run after the cancel, and the claims of one claiming are let go. How
+/// many plans stopped, and how many blocks they had claimed. A tangle is
+/// not a run, and goes on.
 pub(crate) fn cancel(buffer: u32) -> (usize, usize) {
     PLANS.with(|plans| {
         let mut plans = plans.borrow_mut();
         let (before, mut claimed_by_them) = (plans.len(), 0);
         plans.retain_mut(|p| {
-            if p.request.buffer != buffer {
+            if p.request.buffer != buffer || matches!(p.request.what, Planned::Tangle { .. }) {
                 return true;
             }
             if let Stage::Claim { batch, claimed, .. } = &mut p.stage {
@@ -546,6 +566,52 @@ impl Plan {
                     recheck: None,
                 })
             }
+            Stage::Tangle {
+                index,
+                next,
+                planning,
+                file,
+                languages,
+            } => {
+                let doc = Parsed::over(text.borrow_dependent(), index);
+                let (first, bytes) = (*next, planning.bytes());
+                while *next < doc.blocks.len()
+                    && *next - first < PLAN_BLOCKS
+                    && planning.bytes() - bytes < TANGLE_BYTES
+                {
+                    let block = std::slice::from_ref(&doc.blocks[*next]);
+                    if let Err(e) = planning.step(&doc, block, file.as_deref(), languages) {
+                        return Step::Done(super::tangle::refused(e));
+                    }
+                    *next += 1;
+                }
+                if *next < doc.blocks.len() {
+                    return Step::More;
+                }
+                let targets = std::mem::take(planning).finish();
+                if let Err(refusal) = super::tangle::precheck(&targets, file.as_deref()) {
+                    return Step::Done(refusal);
+                }
+                Ok(Stage::TangleCheck {
+                    targets,
+                    checked: 0,
+                })
+            }
+            Stage::TangleCheck { targets, checked } => {
+                let end = (*checked + PLAN_BLOCKS).min(targets.len());
+                for t in &targets[*checked..end] {
+                    if let Err(refusal) = super::tangle::check_grant(t) {
+                        return Step::Done(refusal);
+                    }
+                }
+                *checked = end;
+                if end < targets.len() {
+                    return Step::More;
+                }
+                // Every grant asked, and none refused: all the writes go in
+                // one post.
+                return Step::Done(super::tangle::write(std::mem::take(targets)));
+            }
             Stage::Claim {
                 index,
                 order,
@@ -682,6 +748,15 @@ fn begin(request: &PlanRequest, lines: &[&str], index: Index) -> Result<Stage, V
             packed: packed.clone(),
             at: 0,
             found: Vec::new(),
+        }),
+        Planned::Tangle { file } => Ok(Stage::Tangle {
+            index,
+            next: 0,
+            planning: super::tangle::Planning::default(),
+            file: file.clone(),
+            // A bad languages table costs `:tangle yes` its configured
+            // extensions, not the tangle: babel's own names still apply.
+            languages: super::languages().unwrap_or_default(),
         }),
         // Never planned in steps: `on_plan` answers it in one call.
         Planned::RemoveResult { .. } => Err(Vec::new()),

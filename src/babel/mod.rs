@@ -449,17 +449,7 @@ pub(crate) fn apply_ex_command(
         EXECUTE_BUFFER => plan(run::Planned::Buffer),
         EXECUTE_SUBTREE => plan(run::Planned::Subtree { line }),
         REMOVE_RESULT => Ok(remove_on_key(ctx.buffer_id, doc, line)),
-        TANGLE => {
-            let text = run::whole_text(doc);
-            let lines: Vec<&str> = text.lines().collect();
-            Ok(tangle::tangle(
-                &block::Parsed::new(&lines),
-                doc.path().as_deref(),
-                // A bad languages table costs `:tangle yes` its configured
-                // extensions, not the tangle: babel's own names still apply.
-                &languages().unwrap_or_default(),
-            ))
-        }
+        TANGLE => plan(run::Planned::Tangle { file: doc.path() }),
         other => Err(format!("org: unknown babel ex-command callback {other}")),
     }
 }

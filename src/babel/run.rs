@@ -21,7 +21,7 @@ use super::wrappers::Wrapper;
 use super::Language;
 use crate::lattice::plugin_host::buffer::Document;
 use crate::lattice::plugin_host::host_services;
-use crate::lattice::plugin_host::types::{EchoLevel, Effect, Position, Range};
+use crate::lattice::plugin_host::types::{EchoLevel, Effect};
 
 /// The plugin event carrying a [`PlanRequest`] from a babel key to the
 /// events seam.
@@ -50,6 +50,8 @@ pub(crate) enum Planned {
     Confirmed { packed: String },
     /// `:org-babel-remove-result`: the result of the block on this line.
     RemoveResult { line: u32 },
+    /// `:org-babel-tangle`, of the buffer whose file is `file`.
+    Tangle { file: Option<String> },
 }
 
 /// Send `request` to the events seam. What the key returns: the plan's
@@ -123,24 +125,6 @@ pub(crate) struct RunRequest {
     /// it takes no claim, since the buffer's block is not what runs.
     #[serde(default)]
     pub(crate) export: Option<u64>,
-}
-
-/// The whole buffer, in one crossing.
-pub(crate) fn whole_text(doc: &Document) -> String {
-    let count = doc.line_count();
-    if count == 0 {
-        return String::new();
-    }
-    let last = count - 1;
-    let end = doc.line(last).map_or(0, |l| l.len() as u32);
-    doc.get_text_range(Range {
-        start: Position { line: 0, byte: 0 },
-        end: Position {
-            line: last,
-            byte: end,
-        },
-    })
-    .unwrap_or_default()
 }
 
 /// How a block is named to the user.

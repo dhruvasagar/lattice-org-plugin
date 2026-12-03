@@ -789,6 +789,19 @@ The set is the rule: a value outside it is refused, however it arrives. Put
 `:ETC` among the values to allow others as well. The picker then offers a
 `Use: …` row with whatever you typed.
 
+A graded vocabulary is only useful while every grade means the same thing, so
+a value can carry a note, shown beside it in the picker:
+
+```toml
+[[org.property-value-notes]]
+property = "EVIDENCE"
+value = "consensus"
+note = "accepted by essentially all experts; replicated many times"
+```
+
+Emacs has no equivalent. A note changes nothing about what is allowed or
+written, so files stay the same for emacs to read.
+
 | | |
 |---|---|
 | `<S-Right>` `<S-Left>` | on a property line, step it to the next / previous allowed value |

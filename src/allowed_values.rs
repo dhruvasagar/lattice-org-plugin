@@ -54,6 +54,34 @@ impl Allowed {
     }
 }
 
+/// One `[[org.property-value-notes]]` entry: what a value of a property
+/// means, shown beside it when the value is chosen.
+///
+/// Not org's: org has no annotation for allowed values. It never changes what
+/// is allowed or written — a note for a value outside the set is not shown,
+/// because the set alone decides the rows.
+#[derive(Debug, Clone, PartialEq, Eq, lattice_plugin_sdk::ConfigShape)]
+pub struct ValueNote {
+    /// The property, as in its `NAME_ALL` — `EVIDENCE`.
+    pub property: String,
+    /// One of its allowed values — `consensus`.
+    pub value: String,
+    /// What the value means.
+    pub note: String,
+}
+
+/// The declared shape of `org.property-value-notes`.
+pub type DeclaredNotes = Vec<ValueNote>;
+
+/// The note for `value` of property `key`. The property compares without
+/// case, as property names do; the value exactly, as values do.
+pub fn note_for<'a>(notes: &'a [ValueNote], key: &str, value: &str) -> Option<&'a str> {
+    notes
+        .iter()
+        .find(|n| n.property.eq_ignore_ascii_case(key) && n.value == value)
+        .map(|n| n.note.as_str())
+}
+
 /// Values separated by whitespace, with `"double quotes"` around one that
 /// contains spaces — org's `org-split-string` plus its quote handling.
 pub fn split_values(spec: &str) -> Vec<String> {
@@ -142,6 +170,18 @@ mod tests {
         assert_eq!(a.step(Some("seed"), false), "evergreen");
         assert_eq!(a.step(None, true), "seed");
         assert_eq!(a.step(Some("other"), false), "evergreen");
+    }
+
+    #[test]
+    fn a_note_is_found_by_property_without_case_and_value_exactly() {
+        let notes = vec![ValueNote {
+            property: "EVIDENCE".to_string(),
+            value: "weak".to_string(),
+            note: "few studies".to_string(),
+        }];
+        assert_eq!(note_for(&notes, "evidence", "weak"), Some("few studies"));
+        assert_eq!(note_for(&notes, "EVIDENCE", "Weak"), None);
+        assert_eq!(note_for(&notes, "STATUS", "weak"), None);
     }
 
     #[test]

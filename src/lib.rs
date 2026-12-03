@@ -1894,6 +1894,15 @@ impl Guest for Component {
              An entry's, its ancestors', or its file's own `NAME_ALL` wins. \
              `:ETC` among the values allows others too.",
         );
+        let _ = crate::config_shape::register_option::<allowed_values::DeclaredNotes>(
+            "property-value-notes",
+            &Vec::new(),
+            "What a property's allowed values mean, shown beside each value \
+             when `:org-set-property` offers them. One \
+             `[[org.property-value-notes]]` per value, with `property`, \
+             `value` and `note`. A note never changes what is allowed or \
+             written.",
+        );
         let _ = crate::config_shape::register_option::<Vec<String>>(
             "todo-keywords",
             &DEFAULT_TODO_KEYWORDS
@@ -9908,8 +9917,20 @@ fn set_property_value_choice(
     } else {
         PROPERTY_VALUES_PICKER
     };
-    let mut args = vec![key];
-    args.extend(allowed.values);
+    // Each value with its note beside it, `""` for none: the rows are built in
+    // the picker's own call, which is handed these arguments and nothing else.
+    let notes =
+        crate::config_shape::read_option::<allowed_values::DeclaredNotes>("property-value-notes")
+            .and_then(Result::ok)
+            .unwrap_or_default();
+    let mut args = vec![key.clone()];
+    for value in allowed.values {
+        let note = allowed_values::note_for(&notes, &key, &value)
+            .unwrap_or_default()
+            .to_string();
+        args.push(value);
+        args.push(note);
+    }
     vec![Effect::OpenPicker(
         lattice::plugin_host::types::OpenPickerPayload {
             source: source.to_string(),
@@ -9943,20 +9964,25 @@ fn set_property_command(value: String, key: String) -> lattice::plugin_host::typ
     }
 }
 
-/// The value picker's rows: `args` is `[key, values…]`, as
-/// [`set_property_value_choice`] packs them.
+/// The value picker's rows: `args` is `[key, value, note, value, note…]`, as
+/// [`set_property_value_choice`] packs them. A note is shown beside its value,
+/// in the descriptive column, and is not matched against.
 fn property_value_rows(
     args: &[String],
 ) -> Vec<exports::lattice::plugin_host::picker_source::CandidatePair> {
-    use lattice::plugin_host::types::{CandidateData, CandidateKind, RawCandidate, RoutingPayload};
-    let [key, values @ ..] = args else {
+    use lattice::plugin_host::types::{
+        Annotation, AnnotationCustom, CandidateData, CandidateKind, RawCandidate, RoutingPayload,
+    };
+    let [key, pairs @ ..] = args else {
         return Vec::new();
     };
     VALUE_PICKER_KEY.with(|k| *k.borrow_mut() = Some(key.clone()));
-    values
-        .iter()
-        .map(
-            |value| exports::lattice::plugin_host::picker_source::CandidatePair {
+    pairs
+        .chunks(2)
+        .map(|pair| {
+            let value = &pair[0];
+            let note = pair.get(1).filter(|n| !n.is_empty());
+            exports::lattice::plugin_host::picker_source::CandidatePair {
                 candidate: RawCandidate {
                     insert_text: None,
                     text: value.clone(),
@@ -9964,15 +9990,22 @@ fn property_value_rows(
                     source: Some(PROPERTY_VALUES_PICKER.to_string()),
                     kind: CandidateKind::Plain,
                     data: CandidateData::Plain,
-                    annotations: Vec::new(),
+                    annotations: note
+                        .map(|note| {
+                            vec![Annotation::Custom(AnnotationCustom {
+                                text: note.clone(),
+                                slot: "completion.annotation.doc".to_string(),
+                            })]
+                        })
+                        .unwrap_or_default(),
                     display_spans: Vec::new(),
                 },
                 routing: RoutingPayload::InvokeCommand(set_property_command(
                     value.clone(),
                     key.clone(),
                 )),
-            },
-        )
+            }
+        })
         .collect()
 }
 

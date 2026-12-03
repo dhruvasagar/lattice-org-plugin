@@ -1962,6 +1962,49 @@ async fn a_restricted_set_offers_no_typed_value() {
     assert!(rows.is_empty(), "{rows:?}");
 }
 
+/// A value's note is shown beside it; a value without one has none, and the
+/// note is not what the picker matches on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_note_is_shown_beside_its_value() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let mut editor = org_editor(base.path(), "* Note\n").await;
+    set_global_property(&mut editor, "EVIDENCE_ALL strong weak");
+    editor.handle_effect(lattice_grammar::Effect::SetOption {
+        spec: concat!(
+            "org.property-value-notes=[[note]]\n",
+            "property = \"evidence\"\n",
+            "value = \"weak\"\n",
+            "note = \"few studies\"\n",
+        )
+        .to_string(),
+    });
+
+    goto_line(&mut editor, 0);
+    let out = press_raw(&mut editor, "<C-c><C-x>p");
+    apply_effects(&mut editor, out);
+    submit_prompt(&mut editor, "EVIDENCE");
+    assert_eq!(settle_picker(&mut editor).await, vec!["strong", "weak"]);
+    let notes: Vec<Vec<String>> = editor
+        .picker
+        .as_ref()
+        .expect("open")
+        .candidates
+        .iter()
+        .map(|c| {
+            c.raw
+                .annotations
+                .iter()
+                .map(|a| a.display_text().into_owned())
+                .collect()
+        })
+        .collect();
+    assert_eq!(notes, vec![vec![], vec!["few studies".to_string()]]);
+}
+
 /// Without `:ETC` the set is the rule, whatever path a value comes by.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_value_outside_a_restricted_set_is_refused() {

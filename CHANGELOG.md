@@ -27,6 +27,9 @@
   property line step it through the values, as do
   `:org-property-next-allowed-value [NAME]` and
   `:org-property-previous-allowed-value [NAME]`.
+- **Notes on allowed values.** `[[org.property-value-notes]]` (`property`,
+  `value`, `note`) shows a line of explanation beside a value in the
+  `:org-set-property` picker.
 
 ### Changed
 - **Babel's keys no longer wait for the plan.** `C-c C-c` in a source

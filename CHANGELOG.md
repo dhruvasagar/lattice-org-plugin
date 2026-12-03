@@ -18,6 +18,17 @@
   `:org-babel-cancel` stops runs, not a tangle.
 
 ### Fixed
+- **`C-c C-c` runs the block it was pressed on, even when text lands above
+  it first.** The run is planned a moment after the key, and a line typed,
+  pasted or written above the block in that moment made it run whichever
+  block was now on that line, or say the block had moved. The block is now
+  found again by its language and body, nearest where it was; one whose
+  body changed in that moment is not run, and says so.
+  `:org-babel-execute-subtree` and `:org-babel-remove-result` find their
+  line the same way.
+- **`C-c C-c` runs a block in a file with CRLF line endings.** It read
+  each line with its `\r`, so no `#+end_src` matched and it said it had
+  nothing to do.
 - **Running or tangling a file with many source blocks no longer stops org.**
   Planning read the whole file again for every block, so on
   `:org-babel-execute-buffer` (and again on the confirm's `y`) a file of a

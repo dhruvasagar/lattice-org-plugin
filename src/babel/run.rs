@@ -39,19 +39,43 @@ pub(crate) struct PlanRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Planned {
-    /// `C-c C-c`: the block on this line.
-    Block { line: u32 },
+    /// `C-c C-c`: this block.
+    Block { at: BlockAt },
     /// `:org-babel-execute-buffer`.
     Buffer,
     /// `:org-babel-execute-subtree`: the blocks under the headline above
-    /// this line.
-    Subtree { line: u32 },
+    /// the line that was `line`, whose text is `text`.
+    Subtree { line: u32, text: String },
     /// The confirm's `y`: the blocks it named, by [`pack`]ed keys.
     Confirmed { packed: String },
-    /// `:org-babel-remove-result`: the result of the block on this line.
-    RemoveResult { line: u32 },
+    /// `:org-babel-remove-result`: the result of this block.
+    RemoveResult { at: BlockAt },
     /// `:org-babel-tangle`, of the buffer whose file is `file`.
     Tangle { file: Option<String> },
+}
+
+/// A source block as the key saw it: where its `#+begin_src` was, and what
+/// makes it that block wherever it has moved since. The events seam reads
+/// the buffer a moment after the key, and text typed in that moment moves
+/// lines; the block is found again as a result's key finds it (§5.3), the
+/// one of its language and body nearest where it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BlockAt {
+    pub(crate) line: u32,
+    pub(crate) lang: String,
+    pub(crate) body_hash: u64,
+}
+
+impl BlockAt {
+    /// `block`, read by the key, whose `#+begin_src` is on `line` of the
+    /// buffer.
+    pub(crate) fn of(block: &SrcBlock, line: u32) -> Self {
+        BlockAt {
+            line,
+            lang: block.lang.clone(),
+            body_hash: super::block::body_hash_of(block),
+        }
+    }
 }
 
 /// Send `request` to the events seam. What the key returns: the plan's

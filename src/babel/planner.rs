@@ -29,7 +29,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use super::block::{Index, IndexBuild, Parsed, SrcBlock, SubtreeSearch};
+use super::block::{self, Index, IndexBuild, Parsed, SrcBlock, SubtreeSearch};
 use super::run::{self, Expansion, PlanRequest, Planned, RunRequest};
 use super::Language;
 use crate::lattice::plugin_host::host_services;
@@ -243,15 +243,25 @@ pub(crate) fn on_plan(payload: &[u8]) {
     let Some(text) = host_services::buffer_text(request.buffer) else {
         return;
     };
-    if let Planned::RemoveResult { line } = request.what {
+    if let Planned::RemoveResult { at } = &request.what {
         // A result away from its block, which the key could not reach.
         // One call, from reading the buffer to posting the edit, so the
         // edit is made to the text it was worked out on as nearly as a
         // run's result is. The key sends this only for a file small enough
         // to read in one call.
         let lines: Vec<&str> = text.lines().collect();
-        let effects = super::remove_result(request.buffer, &lines, text.ends_with('\n'), line);
-        super::jobs::post(effects);
+        let begin = Parsed::new(&lines)
+            .near(at.line, &at.lang, at.body_hash)
+            .map(|b| b.begin_line);
+        super::jobs::post(match begin {
+            Some(begin) => {
+                super::remove_result(request.buffer, &lines, text.ends_with('\n'), begin)
+            }
+            None => super::echo(
+                EchoLevel::Info,
+                "org: the source block changed before its result could be removed",
+            ),
+        });
         return;
     }
     let id = NEXT_PLAN.with(|n| {
@@ -726,11 +736,14 @@ fn split<'a>(
 /// already in order) check them.
 fn begin(request: &PlanRequest, lines: &[&str], index: Index) -> Result<Stage, Vec<Effect>> {
     match &request.what {
-        Planned::Block { line } => {
-            let Some(begin) = index.block_containing(*line).map(|b| b.begin_line) else {
+        Planned::Block { at } => {
+            let Some(begin) = index
+                .near(at.line, &at.lang, at.body_hash)
+                .map(|b| b.begin_line)
+            else {
                 return Err(super::echo(
                     EchoLevel::Info,
-                    "org: the source block moved before it could run",
+                    "org: the source block changed before it could run",
                 ));
             };
             Ok(ordering(index, vec![begin]))
@@ -739,8 +752,13 @@ fn begin(request: &PlanRequest, lines: &[&str], index: Index) -> Result<Stage, V
             let roots = index.blocks.iter().map(|b| b.begin_line).collect();
             Ok(ordering(index, roots))
         }
-        Planned::Subtree { line } => Ok(Stage::Subtree {
-            search: SubtreeSearch::new(lines, *line),
+        Planned::Subtree { line, text } => Ok(Stage::Subtree {
+            // Where the line the key was on is now; where it was, if it is
+            // gone.
+            search: SubtreeSearch::new(
+                lines,
+                block::line_near(lines, *line, text).unwrap_or(*line),
+            ),
             index,
         }),
         Planned::Confirmed { packed } => Ok(Stage::Unpack {
@@ -803,6 +821,54 @@ fn already_running(block: &SrcBlock) -> Vec<Effect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The roots `C-c C-c` on `line` of `before` runs once the plan reads
+    /// `after`, the text an edit made in between.
+    fn block_roots(before: &str, line: u32, after: &str) -> Option<Vec<u32>> {
+        let before: Vec<&str> = before.lines().collect();
+        let block = block::src_block_at(&before, line).expect("a block at the key");
+        let first = block::src_block_at(&before, line)
+            .map(|b| b.begin_line)
+            .unwrap();
+        let request = PlanRequest {
+            buffer: 1,
+            base: None,
+            what: Planned::Block {
+                at: super::super::run::BlockAt::of(&block, first),
+            },
+        };
+        let lines: Vec<&str> = after.lines().collect();
+        let mut build = IndexBuild::new();
+        while !build.step(&lines, usize::MAX) {}
+        match begin(&request, &lines, build.finish()).ok()? {
+            Stage::Order { roots, .. } => Some(roots),
+            _ => panic!("a block's plan orders it"),
+        }
+    }
+
+    /// Text typed above the block between the key and the plan's read moves
+    /// it: the plan runs the block the key was on, where it is now.
+    #[test]
+    fn a_block_moved_before_the_plan_reads_is_the_one_run() {
+        let doc = "* Run\n#+begin_src sh\necho hi\n#+end_src\nafter\n";
+        let moved = format!("new line\nanother\n{doc}");
+        assert_eq!(block_roots(doc, 2, &moved), Some(vec![3]));
+        assert_eq!(block_roots(doc, 2, doc), Some(vec![1]));
+        // Its twin far above is not it.
+        let twin = "#+begin_src sh\necho hi\n#+end_src\n";
+        let doc = format!("{twin}{}{twin}", "prose\n".repeat(20));
+        let moved = format!("x\ny\n{doc}");
+        assert_eq!(block_roots(&doc, 24, &moved), Some(vec![25]));
+        assert_eq!(block_roots(&doc, 1, &moved), Some(vec![2]));
+    }
+
+    /// A block whose body changed between the key and the read is not run.
+    #[test]
+    fn a_block_changed_before_the_plan_reads_is_not_run() {
+        let doc = "#+begin_src sh\necho hi\n#+end_src\n";
+        let changed = "#+begin_src sh\necho ho\n#+end_src\n";
+        assert_eq!(block_roots(doc, 1, changed), None);
+    }
 
     /// The split in steps is `str::lines`, wherever a step's cut falls:
     /// in `\r\n`, in a multibyte character, before a missing final newline.

@@ -716,6 +716,20 @@ async fn a_missing_interpreter_reports_the_spawn_error() {
     );
 }
 
+/// A CRLF file's lines carry the `\r` a key reads and the plan's split
+/// drops: the block is found, and runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_in_a_crlf_file_runs() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = sh_doc("echo hi").replace('\n', "\r\n");
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    goto_line(&mut editor, 2);
+    press(&mut editor, "<C-c><C-c>");
+    settle(&mut editor, has("#+RESULTS:")).await;
+    assert!(text(&editor).contains(": hi"), "{}", text(&editor));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn editing_above_the_block_while_it_runs_still_lands_on_it() {
     require_component!();
@@ -725,6 +739,10 @@ async fn editing_above_the_block_while_it_runs_still_lands_on_it() {
             .await;
     goto_line(&mut editor, 2);
     press(&mut editor, "<C-c><C-c>");
+    // Running: the edit lands while the block runs, not before its plan
+    // reads the buffer (`a_block_moved_before_the_plan_reads_is_the_one_run`
+    // is that case).
+    settle_signs(&mut editor, &[1]).await;
     edit(&mut editor, (0, 0), (0, 0), "new line\nanother\n");
     settle(&mut editor, has("#+RESULTS:")).await;
     assert_eq!(
@@ -742,6 +760,10 @@ async fn editing_the_block_body_while_it_runs_sends_output_to_org_babel() {
             .await;
     goto_line(&mut editor, 2);
     press(&mut editor, "<C-c><C-c>");
+    // Running: the edit lands while the block runs, not before its plan
+    // reads the buffer (`a_block_moved_before_the_plan_reads_is_the_one_run`
+    // is that case).
+    settle_signs(&mut editor, &[1]).await;
     // `echo hi` → `echo ho`: the block the run was for is not there any more.
     edit(&mut editor, (3, 6), (3, 7), "o");
     let edited = text(&editor);
@@ -763,6 +785,10 @@ async fn deleting_the_block_while_it_runs_sends_output_to_org_babel() {
             .await;
     goto_line(&mut editor, 2);
     press(&mut editor, "<C-c><C-c>");
+    // Running: the edit lands while the block runs, not before its plan
+    // reads the buffer (`a_block_moved_before_the_plan_reads_is_the_one_run`
+    // is that case).
+    settle_signs(&mut editor, &[1]).await;
     edit(&mut editor, (1, 0), (5, 0), "");
     editor.last_message = None;
     settle(&mut editor, |e| e.last_message.is_some()).await;
@@ -1488,6 +1514,8 @@ async fn closing_the_buffer_while_it_runs_sends_output_to_org_babel() {
             .await;
     goto_line(&mut editor, 2);
     press(&mut editor, "<C-c><C-c>");
+    // Running: the buffer closes on a run in flight.
+    settle_signs(&mut editor, &[1]).await;
     ex(&mut editor, "bd!");
     editor.last_message = None;
     settle(&mut editor, |e| e.last_message.is_some()).await;

@@ -717,6 +717,31 @@ impl Hasher for Prehashed {
     }
 }
 
+/// The hash of `block`'s body that keys and [`Index::near`] compare.
+pub(crate) fn body_hash_of(block: &SrcBlock) -> u64 {
+    fnv(&block.body)
+}
+
+/// How far [`line_near`] looks each way: what can be typed or pasted in
+/// the moment between a key and its plan's read, with room to spare, and a
+/// bounded search on a file where the line is gone.
+const NEAR_LINES: usize = 10_000;
+
+/// The line nearest `line` (of `lines`) whose text is `text`, searched
+/// outward up to [`NEAR_LINES`] each way: a line a key saw, wherever text
+/// typed since has moved it.
+pub(crate) fn line_near(lines: &[&str], line: u32, text: &str) -> Option<u32> {
+    let at = line as usize;
+    let reach = NEAR_LINES.min(at.max(lines.len()));
+    (0..=reach).find_map(|d| {
+        [at.checked_sub(d), at.checked_add(d).filter(|_| d > 0)]
+            .into_iter()
+            .flatten()
+            .find(|&i| lines.get(i) == Some(&text))
+            .map(|i| i as u32)
+    })
+}
+
 /// [`fnv`] fed a piece at a time: byte-wise, so the pieces hash as their
 /// concatenation does.
 struct Fnv(u64);
@@ -1051,14 +1076,17 @@ fn may_be_keyword(line: &str) -> bool {
 pub(crate) const BLOCK_LINES: usize = 40;
 
 impl Index {
-    /// The block `line` is in, from its `#+begin_src` to its `#+end_src`.
-    pub(crate) fn block_containing(&self, line: u32) -> Option<&SrcBlock> {
-        let i = self
-            .blocks
-            .partition_point(|b| b.begin_line <= line)
-            .checked_sub(1)?;
-        let block = &self.blocks[i];
-        (line <= block.end_line).then_some(block)
+    /// The block of `lang` whose body hashes to `body_hash` with its
+    /// `#+begin_src` nearest `line`: the block a key saw there, wherever an
+    /// edit since has moved it, as [`Parsed::find`] finds a result's block
+    /// once its twins have changed.
+    pub(crate) fn near(&self, line: u32, lang: &str, body_hash: u64) -> Option<&SrcBlock> {
+        self.blocks
+            .iter()
+            .zip(&self.hashes)
+            .filter(|(b, &h)| h == body_hash && b.lang == lang)
+            .map(|(b, _)| b)
+            .min_by_key(|b| b.begin_line.abs_diff(line))
     }
 }
 
@@ -1387,6 +1415,18 @@ mod tests {
     }
 
     use super::*;
+
+    /// A line the key saw is found where text typed since moved it: the
+    /// copy nearest where it was, or none once it is gone.
+    #[test]
+    fn a_line_is_found_nearest_where_it_was() {
+        let lines = ["a", "* H", "b", "c", "* H", "d"];
+        assert_eq!(line_near(&lines, 1, "* H"), Some(1));
+        assert_eq!(line_near(&lines, 3, "* H"), Some(4));
+        assert_eq!(line_near(&lines, 2, "* H"), Some(1));
+        assert_eq!(line_near(&lines, 40, "a"), Some(0));
+        assert_eq!(line_near(&lines, 1, "* gone"), None);
+    }
 
     fn bounds(text: &str, at: u32) -> Option<SrcBounds> {
         let lines: Vec<String> = text.lines().map(str::to_string).collect();

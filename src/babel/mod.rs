@@ -352,6 +352,17 @@ fn unconfigured(lang: &str) -> Vec<Effect> {
 }
 
 /// `apply-action` for babel's ids.
+/// Line `n` of `doc` as the rest of babel reads lines: without the `\r`
+/// that `line` keeps in a CRLF file, as `str::lines` splits the text the
+/// events seam reads. With it, no `#+end_src` matched.
+fn key_line(doc: &Document, n: u32) -> Option<String> {
+    let mut line = doc.line(n)?;
+    if line.ends_with('\r') {
+        line.pop();
+    }
+    Some(line)
+}
+
 pub(crate) fn apply_action(
     callback: u32,
     ctx: &ActionContext,
@@ -365,15 +376,25 @@ pub(crate) fn apply_action(
             // answers as if babel's were not there. Read a line at a time,
             // bounded by the nearest headline: the key must not cost the
             // size of the file.
-            let line = |n: u32| doc.line(n);
-            if block::src_bounds_at(&line, doc.line_count(), ctx.cursor.line).is_none() {
+            let line = |n: u32| key_line(doc, n);
+            let Some(bounds) = block::src_bounds_at(&line, doc.line_count(), ctx.cursor.line)
+            else {
                 return Ok(vec![Effect::Declined]);
-            }
+            };
+            // The block itself, read from its lines, so the events seam
+            // finds it wherever text typed meanwhile has moved it.
+            let text: Vec<String> = (bounds.begin_line..=bounds.end_line)
+                .map(|n| key_line(doc, n).unwrap_or_default())
+                .collect();
+            let text: Vec<&str> = text.iter().map(String::as_str).collect();
+            let Some(block) = block::src_block_at(&text, 0) else {
+                return Ok(vec![Effect::Declined]);
+            };
             Ok(run::request_plan(&run::PlanRequest {
                 buffer: ctx.buffer_id,
                 base: run::base_dir(doc),
                 what: run::Planned::Block {
-                    line: ctx.cursor.line,
+                    at: run::BlockAt::of(&block, bounds.begin_line),
                 },
             }))
         }
@@ -447,7 +468,10 @@ pub(crate) fn apply_ex_command(
     let line = ctx.cursor.line;
     match callback {
         EXECUTE_BUFFER => plan(run::Planned::Buffer),
-        EXECUTE_SUBTREE => plan(run::Planned::Subtree { line }),
+        EXECUTE_SUBTREE => plan(run::Planned::Subtree {
+            line,
+            text: key_line(doc, line).unwrap_or_default(),
+        }),
         REMOVE_RESULT => Ok(remove_on_key(ctx.buffer_id, doc, line)),
         TANGLE => plan(run::Planned::Tangle { file: doc.path() }),
         other => Err(format!("org: unknown babel ex-command callback {other}")),
@@ -476,7 +500,7 @@ const FAR_BYTES: u64 = 2 << 20;
 /// events seam, for a file it can read in one call.
 fn remove_on_key(buffer: u32, doc: &Document, at: u32) -> Vec<Effect> {
     let count = doc.line_count();
-    let line = |n: u32| doc.line(n);
+    let line = |n: u32| key_line(doc, n);
     let Some(bounds) = block::src_bounds_at(&line, count, at) else {
         return echo(EchoLevel::Info, "org: not in a source block");
     };
@@ -484,7 +508,7 @@ fn remove_on_key(buffer: u32, doc: &Document, at: u32) -> Vec<Effect> {
     // whose result is whose.
     let mut first = bounds.begin_line;
     while first > 0
-        && doc.line(first - 1).is_some_and(|l| {
+        && key_line(doc, first - 1).is_some_and(|l| {
             ["name", "header", "headers"]
                 .iter()
                 .any(|k| block::keyword_value(&l, k).is_some())
@@ -557,7 +581,9 @@ fn remove_on_key(buffer: u32, doc: &Document, at: u32) -> Vec<Effect> {
         return run::request_plan(&run::PlanRequest {
             buffer,
             base: None,
-            what: run::Planned::RemoveResult { line: at },
+            what: run::Planned::RemoveResult {
+                at: run::BlockAt::of(&b, first + b.begin_line),
+            },
         });
     }
 }

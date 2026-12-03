@@ -135,7 +135,32 @@ pub fn set_entry_property(
     key: &str,
     value: &str,
 ) -> PropertyEdit {
-    let first = drawer_line_for(line, headline_line);
+    set_in_drawer_at(line, drawer_line_for(line, headline_line), key, value)
+}
+
+/// The edit that makes `:KEY: value` true of the FILE: its own drawer, which
+/// is the one that opens the file.
+///
+/// Line 0 and nowhere else, because that is the only place the file's node
+/// is read from — by the roam index, by `:org-roam-backlinks`, and by emacs
+/// org-roam, whose `:ID:` lives there. A drawer further down the preamble is
+/// not the file's, so it is not edited; a new drawer goes at the very top.
+pub fn set_file_property(
+    line: &dyn Fn(u32) -> Option<String>,
+    key: &str,
+    value: &str,
+) -> PropertyEdit {
+    set_in_drawer_at(line, 0, key, value)
+}
+
+/// The drawer opening at `first`, or a new one there: the walk both an
+/// entry's drawer and the file's share.
+fn set_in_drawer_at(
+    line: &dyn Fn(u32) -> Option<String>,
+    first: u32,
+    key: &str,
+    value: &str,
+) -> PropertyEdit {
     let opener = line(first);
 
     let Some(opener) = opener.filter(|text| opens_drawer(text)) else {
@@ -183,6 +208,49 @@ mod tests {
     fn lines(text: &str) -> impl Fn(u32) -> Option<String> + '_ {
         let owned: Vec<String> = text.lines().map(str::to_string).collect();
         move |n: u32| owned.get(n as usize).cloned()
+    }
+
+    #[test]
+    fn a_file_with_no_drawer_gets_one_at_the_very_top() {
+        let l = lines("#+title: Note\n\nbody\n");
+        assert_eq!(
+            set_file_property(&l, "TYPE", "concept"),
+            PropertyEdit::Insert {
+                at: 0,
+                text: ":PROPERTIES:\n:TYPE:     concept\n:END:".to_string(),
+            }
+        );
+    }
+
+    /// The file's drawer is edited like an entry's: a key it has is replaced,
+    /// a key it lacks goes just inside the opener.
+    #[test]
+    fn the_file_drawer_is_edited_in_place() {
+        let l = lines(":PROPERTIES:\n:ID:       F-1\n:STATUS:   seed\n:END:\n#+title: Note\n");
+        assert_eq!(
+            set_file_property(&l, "status", "draft"),
+            PropertyEdit::Replace {
+                at: 2,
+                text: ":status:   draft".to_string(),
+            }
+        );
+        assert_eq!(
+            set_file_property(&l, "TYPE", "concept"),
+            PropertyEdit::Insert {
+                at: 1,
+                text: ":TYPE:     concept".to_string(),
+            }
+        );
+    }
+
+    /// A drawer lower in the preamble is not the file's: a new one goes on top.
+    #[test]
+    fn a_drawer_below_the_title_is_not_the_files() {
+        let l = lines("#+title: Note\n:PROPERTIES:\n:TYPE: x\n:END:\n");
+        assert!(matches!(
+            set_file_property(&l, "TYPE", "concept"),
+            PropertyEdit::Insert { at: 0, .. }
+        ));
     }
 
     #[test]

@@ -754,6 +754,13 @@ Each key acts on the headline you are *under*, so you can mark a task from
 anywhere in its body without navigating to it first. Setting or cycling a
 keyword leaves the priority and tags exactly where they were.
 
+Above the first headline the entry is the **file**. There `<leader>o:` (or
+`C-c C-q`) edits the file's `#+filetags:` line — in place, or added after the
+title when there is none, and removed when you clear the tags — and
+`C-c C-x p` (`:org-set-property`) writes to the drawer that opens the file,
+creating it at the very top if there is none. That drawer is where an
+org-roam note keeps its `:ID:`, aliases and properties.
+
 ### Declaring your states
 
 `org.todo-keywords` takes emacs' `org-todo-keywords` syntax, a list with one

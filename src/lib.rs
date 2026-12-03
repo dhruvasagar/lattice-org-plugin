@@ -257,6 +257,7 @@ mod org_date;
 // OA.25: the line below a headline, and the rules for writing one field of it
 // without destroying the others.
 mod complete;
+mod filetags;
 mod planning;
 // OE.1: an entry's `:PROPERTIES:` drawer — where it starts, and the edit that
 // writes one key of it without disturbing the others.
@@ -9169,7 +9170,18 @@ fn set_tags_prompt(
     let line = |n: u32| doc.line(n);
     let hl = headline::Headlines::new(tree, &line, doc.line_count());
     let Some((start, _)) = hl.enclosing(ctx.cursor.line) else {
-        return vec![Effect::None];
+        // Above the first headline the tags are the file's.
+        if !at_file_level(ctx, doc, tree) {
+            return vec![Effect::None];
+        }
+        return vec![Effect::OpenPrompt(
+            lattice::plugin_host::types::OpenPromptPayload {
+                prompt: "File tags: ".to_string(),
+                initial: filetags::current(&line),
+                on_submit_action: "org-set-tags-submit".to_string(),
+                buffer_name: None,
+            },
+        )];
     };
     let keywords = todo_keywords();
     let initial = doc
@@ -9687,7 +9699,7 @@ fn set_property_prompt(
     doc: &Document,
     tree: Option<&TreeSnapshot>,
 ) -> Vec<Effect> {
-    if PlanTarget::resolve(ctx, doc, tree).is_none() {
+    if PlanTarget::resolve(ctx, doc, tree).is_none() && !at_file_level(ctx, doc, tree) {
         return vec![Effect::Echo(EchoPayload {
             level: EchoLevel::Warn,
             text: "org: not inside a headline — a property goes on an entry".to_string(),
@@ -9743,34 +9755,128 @@ fn set_property_write(
         // possible answer to it.
         return vec![Effect::None];
     };
-    let Some(target) = PlanTarget::resolve(ctx, doc, tree) else {
-        return vec![Effect::None];
-    };
     let value = submitted_text(args).unwrap_or_default().trim().to_string();
-    let line = |n: u32| target.line(n, doc);
-    match properties::set_entry_property(&line, target.headline, key.trim(), &value) {
+    if let Some(target) = PlanTarget::resolve(ctx, doc, tree) {
+        let line = |n: u32| target.line(n, doc);
+        let edit = properties::set_entry_property(&line, target.headline, key.trim(), &value);
+        return apply_property_edit(target.buffer, edit, &line, ctx.cursor);
+    }
+    // Above the first headline the entry is the file: its own drawer.
+    if at_file_level(ctx, doc, tree) {
+        let line = |n: u32| doc.line(n);
+        let edit = properties::set_file_property(&line, key.trim(), &value);
+        return apply_property_edit(ctx.buffer_id, edit, &line, ctx.cursor);
+    }
+    vec![Effect::None]
+}
+
+/// A [`properties::PropertyEdit`] as the effect that makes it.
+fn apply_property_edit(
+    buffer: u32,
+    edit: properties::PropertyEdit,
+    line: &dyn Fn(u32) -> Option<String>,
+    cursor: Position,
+) -> Vec<Effect> {
+    match edit {
         properties::PropertyEdit::Replace { at, text } => {
             let len = line(at).map(|l| l.len() as u32).unwrap_or(0);
-            replace_lines_at(target.buffer, at, at, len, text, ctx.cursor)
+            replace_lines_at(buffer, at, at, len, text, cursor)
         }
-        // Anchored on the line ABOVE, exactly as `plan_submit` anchors its
-        // insert: at end of document the line being inserted before does not
-        // exist, and a range naming it is out of bounds.
         properties::PropertyEdit::Insert { at, text } => {
-            let above = at.saturating_sub(1);
-            let Some(prev) = line(above) else {
-                return vec![Effect::None];
-            };
-            replace_lines_at(
-                target.buffer,
-                above,
-                above,
-                prev.len() as u32,
-                format!("{prev}\n{text}"),
-                ctx.cursor,
-            )
+            insert_lines_before(buffer, at, text, line, cursor)
         }
     }
+}
+
+/// Insert whole `text` before line `at`.
+///
+/// Anchored on the line ABOVE, as `plan_submit` anchors its insert: at end of
+/// document the line being inserted before does not exist, and a range naming
+/// it is out of bounds. At the top of the file there is no line above, so the
+/// text goes in at the start of line 0 instead.
+fn insert_lines_before(
+    buffer: u32,
+    at: u32,
+    text: String,
+    line: &dyn Fn(u32) -> Option<String>,
+    cursor: Position,
+) -> Vec<Effect> {
+    if at == 0 {
+        return replace_lines_at(buffer, 0, 0, 0, format!("{text}\n"), cursor);
+    }
+    let above = at - 1;
+    let Some(prev) = line(above) else {
+        return vec![Effect::None];
+    };
+    replace_lines_at(
+        buffer,
+        above,
+        above,
+        prev.len() as u32,
+        format!("{prev}\n{text}"),
+        cursor,
+    )
+}
+
+/// Remove line `at` whole, newline included.
+fn delete_line(
+    buffer: u32,
+    at: u32,
+    line: &dyn Fn(u32) -> Option<String>,
+    cursor: Position,
+) -> Vec<Effect> {
+    let Some(text) = line(at) else {
+        return vec![Effect::None];
+    };
+    if at == 0 {
+        // Join onto the next line's start, or empty the only line.
+        return match line(1) {
+            Some(_) => replace_lines_at(buffer, 0, 1, 0, String::new(), cursor),
+            None => replace_lines_at(buffer, 0, 0, text.len() as u32, String::new(), cursor),
+        };
+    }
+    let Some(prev) = line(at - 1) else {
+        return vec![Effect::None];
+    };
+    replace_lines_at(buffer, at - 1, at, text.len() as u32, prev, cursor)
+}
+
+/// `#+filetags:` made `tags`: the file-level half of `:org-set-tags`.
+fn set_filetags(ctx: &ActionContext, doc: &Document, tags: &str) -> Vec<Effect> {
+    let line = |n: u32| doc.line(n);
+    match filetags::set(&line, tags) {
+        filetags::FiletagsEdit::Replace { at, text } => {
+            let len = line(at).map(|l| l.len() as u32).unwrap_or(0);
+            replace_lines_at(ctx.buffer_id, at, at, len, text, ctx.cursor)
+        }
+        filetags::FiletagsEdit::Insert { at, text } => {
+            insert_lines_before(ctx.buffer_id, at, text, &line, ctx.cursor)
+        }
+        filetags::FiletagsEdit::Delete { at } => delete_line(ctx.buffer_id, at, &line, ctx.cursor),
+        filetags::FiletagsEdit::Unchanged => vec![Effect::None],
+    }
+}
+
+/// Whether the cursor is above the first headline of an org file, where the
+/// entry a property or tag command acts on is the file itself.
+///
+/// Only in a file: an agenda row is a headline in its source (so
+/// [`PlanTarget`] answers there), and an agenda header or a non-org buffer has
+/// no file-level entry to edit.
+fn at_file_level(ctx: &ActionContext, doc: &Document, tree: Option<&TreeSnapshot>) -> bool {
+    if row_source(ctx).is_some() {
+        return false;
+    }
+    if !doc
+        .path()
+        .is_some_and(|p| p.to_ascii_lowercase().ends_with(".org"))
+    {
+        return false;
+    }
+    let line = |n: u32| doc.line(n);
+    headline::Headlines::new(tree, &line, doc.line_count())
+        .enclosing(ctx.cursor.line)
+        .is_none()
 }
 
 /// The name the previous hop smuggled through `buffer-name` (OC.3a) — the
@@ -10290,6 +10396,9 @@ impl GrammarCallbacks for Component {
                 let Some(tags) = submitted_text(&ctx.args) else {
                     return Ok(vec![Effect::None]);
                 };
+                if at_file_level(&ctx, doc, tree) {
+                    return Ok(set_filetags(&ctx, doc, &tags));
+                }
                 Ok(rewrite_headline(&ctx, doc, tree, move |line, kw| {
                     todo::set_tags(line, kw, &tags)
                 }))

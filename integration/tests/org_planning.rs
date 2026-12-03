@@ -1760,6 +1760,67 @@ async fn an_empty_property_name_backs_out() {
     );
 }
 
+/// Above the first headline the entry is the file: the property goes in the
+/// drawer that opens it — made at the very top when there is none, and added
+/// to when there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_property_above_the_first_headline_writes_the_file_drawer() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let mut editor = org_editor(base.path(), "#+title: Note\n\nbody\n* Heading\n").await;
+
+    for (key, value) in [("TYPE", "concept"), ("STATUS", "seed")] {
+        goto_line(&mut editor, 2);
+        let out = press_raw(&mut editor, "<C-c><C-x>p");
+        apply_effects(&mut editor, out);
+        submit_prompt(&mut editor, key);
+        submit_prompt(&mut editor, value);
+    }
+
+    assert_eq!(
+        text(&editor),
+        ":PROPERTIES:\n:STATUS:   seed\n:TYPE:     concept\n:END:\n#+title: Note\n\nbody\n* Heading\n",
+        "one drawer, at the top, holding both"
+    );
+}
+
+/// Above the first headline the tags are `#+filetags:` — added beside the
+/// title, shown in the prompt next time, and removed when cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_tags_above_the_first_headline_edits_filetags() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let note = ":PROPERTIES:\n:ID:       X\n:END:\n#+title: Note\n\nbody\n* Heading\n";
+    let mut editor = org_editor(base.path(), note).await;
+
+    goto_line(&mut editor, 5);
+    let out = press_raw(&mut editor, "<C-c><C-q>");
+    apply_effects(&mut editor, out);
+    assert_eq!(
+        editor.pending_prompt_submit_action.as_deref(),
+        Some("org-set-tags-submit"),
+        "above the first headline the tags prompt still opens"
+    );
+    submit_prompt(&mut editor, "health work");
+    assert_eq!(
+        text(&editor),
+        ":PROPERTIES:\n:ID:       X\n:END:\n#+title: Note\n#+filetags: :health:work:\n\nbody\n* Heading\n"
+    );
+
+    goto_line(&mut editor, 6);
+    let out = press_raw(&mut editor, "<C-c><C-q>");
+    let initial = apply_effects(&mut editor, out);
+    assert_eq!(initial, ":health:work:", "the prompt shows the file's tags");
+    submit_prompt(&mut editor, "");
+    assert_eq!(text(&editor), note, "cleared, the line goes");
+}
+
 /// From the agenda, the drawer lands in the SOURCE file.
 ///
 /// The case with no cheaper coverage, and OA.25's reason: an agenda row is one

@@ -14,6 +14,11 @@
   the title, and a `node` template files into the note at point. `C-c n b`
   (`<leader>onb`) lists the backlinks of the node at point. The find
   picker's create menu no longer offers `node` templates.
+- **Tags and properties for the file itself.** Above the first headline,
+  `:org-set-tags` (`C-c C-q`) edits `#+filetags:` and `:org-set-property`
+  (`C-c C-x p`) writes the drawer that opens the file — where a roam note
+  keeps its metadata. Before, one did nothing there and the other said
+  "not inside a headline".
 
 ### Changed
 - **Babel's keys no longer wait for the plan.** `C-c C-c` in a source

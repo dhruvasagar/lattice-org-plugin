@@ -28,9 +28,17 @@
   background side as it started, and `:org-babel-cancel` on a run of
   20,000 did nothing, leaving every block's running sign up. A run's
   blocks are now claimed, and let go of, a few hundred at a time; a run
-  of 20,000 blocks is tested to start and to cancel. Writing a result
-  into a file of several thousand blocks still stops it; that is the next
-  change.
+  of 20,000 blocks is tested to start and to cancel.
+- **A result is written into a file of many blocks.** Writing a block's
+  result, and drawing the running signs, read every block of the file in
+  full, so in a file of a few thousand blocks the result was lost and
+  org's background side stopped. They now find the one block they need,
+  about a third of the work on a 20,000-line file and a fifth on one that
+  is nothing but blocks; a file of 9,000 blocks and one of 60,000 lines of
+  prose are tested. A file of more than 100,000 lines, 3 MB or 20,000
+  `#+` lines is refused with a message, and the block's output kept in
+  `:org-babel-output`: the result must be worked out from the text it goes
+  into, in one piece.
 - **`org-capture-menu`'s arguments in the README** are the group's key and,
   optionally, the file to capture into. The README listed an internal marker
   first, and a plugin passing it got *no capture group `capture-group`*.

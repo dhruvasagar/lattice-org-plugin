@@ -19,12 +19,39 @@ pub(crate) struct SrcBounds {
     pub(crate) lang: String,
 }
 
+/// Whether `text` starts with `lower`, ASCII case ignored; `lower` is
+/// lowercase ASCII. What `eq_ignore_ascii_case` on a prefix answers, as a
+/// plain byte loop: that costs about a quarter of the fuel in the plugin's
+/// wasm, and the markers are tested on every `#+` line of a file.
+fn starts_with_ci(text: &str, lower: &str) -> bool {
+    let (t, p) = (text.as_bytes(), lower.as_bytes());
+    if t.len() < p.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < p.len() {
+        let (c, q) = (t[i], p[i]);
+        // A lowercase letter matches itself and its capital, which differ
+        // only in 0x20; anything else matches only itself.
+        let same = if q.is_ascii_lowercase() {
+            c | 0x20 == q
+        } else {
+            c == q
+        };
+        if !same {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// The rest of `line` after a case-insensitive `#+<marker>` that starts it
 /// (after indentation), when the marker is followed by a space or the end.
 fn after_marker<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
     let trimmed = line.trim_start();
-    let head = trimmed.get(..marker.len())?;
-    if !head.eq_ignore_ascii_case(marker) {
+    // An ASCII match, so the marker's end is a character boundary.
+    if !starts_with_ci(trimmed, marker) {
         return None;
     }
     let rest = &trimmed[marker.len()..];
@@ -92,7 +119,8 @@ pub(crate) fn src_bounds_at(
 }
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use super::header_args::HeaderArgs;
@@ -143,7 +171,7 @@ pub(crate) struct Results {
 /// runs on every line of a plan.
 pub(crate) fn keyword_value<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
     let rest = line.trim_start().strip_prefix("#+")?;
-    if !rest.get(..keyword.len())?.eq_ignore_ascii_case(keyword) {
+    if !starts_with_ci(rest, keyword) {
         return None;
     }
     Some(rest[keyword.len()..].strip_prefix(':')?.trim())
@@ -152,8 +180,7 @@ pub(crate) fn keyword_value<'a>(line: &'a str, keyword: &str) -> Option<&'a str>
 /// `#+RESULTS:` / `#+RESULTS[hash]:`, as `(hash, name)`.
 fn results_keyword(line: &str) -> Option<(Option<String>, String)> {
     let t = line.trim_start();
-    let head = t.get(..9)?;
-    if !head.eq_ignore_ascii_case("#+results") {
+    if !starts_with_ci(t, "#+results") {
         return None;
     }
     let rest = &t[9..];
@@ -293,31 +320,80 @@ fn find_results(
     })
 }
 
-/// Read the block whose markers are on `begin` and `end`.
-fn read_block(lines: &[&str], begin: usize, end: usize, named: Option<&NamedResults>) -> SrcBlock {
-    let header_text = begin_src_header(lines[begin]).unwrap_or("");
-    let lang = header_text
-        .split_whitespace()
-        .next()
-        .filter(|w| !w.starts_with(':'))
-        .unwrap_or("")
-        .to_string();
-    // Affiliated keywords sit directly above: `#+NAME:` and `#+HEADER:`
-    // lines, in any order.
+/// The language of a block whose `#+begin_src` header is `header_text`:
+/// its first word, unless that is already a header argument.
+fn lang_of(header_text: &str) -> &str {
+    let b = header_text.as_bytes();
+    let space = |c: u8| matches!(c, 0x09..=0x0D | b' ');
+    let start = b.iter().position(|&c| !space(c)).unwrap_or(b.len());
+    let len = b[start..]
+        .iter()
+        .position(|&c| space(c))
+        .unwrap_or(b.len() - start);
+    let word = &b[start..start + len];
+    if !word.is_ascii() || b[..start].iter().any(|c| !c.is_ascii()) {
+        // Unicode whitespace may sit in or around it.
+        return header_text
+            .split_whitespace()
+            .next()
+            .filter(|w| !w.starts_with(':'))
+            .unwrap_or("");
+    }
+    // An ASCII run between ASCII whitespace: character boundaries.
+    let word = &header_text[start..start + len];
+    if word.starts_with(':') {
+        ""
+    } else {
+        word
+    }
+}
+
+/// The affiliated keywords of the block whose `#+begin_src` is on `begin`:
+/// the `#+NAME:` and `#+HEADER:` lines directly above it, in any order.
+/// Returns its first line and its name (the topmost `#+NAME:`), and hands
+/// each header line to `header`, nearest first.
+fn affiliated<'a>(
+    lines: &[&'a str],
+    begin: usize,
+    mut header: impl FnMut(&'a str),
+) -> (usize, Option<&'a str>) {
     let mut first = begin;
     let mut name = None;
-    let mut headers = Vec::new();
     while first > 0 {
         let l = lines[first - 1];
         if let Some(v) = keyword_value(l, "name") {
-            name = Some(v.to_string());
+            name = Some(v);
         } else if let Some(v) = keyword_value(l, "header").or_else(|| keyword_value(l, "headers")) {
-            headers.push(v);
+            header(v);
         } else {
             break;
         }
         first -= 1;
     }
+    (first, name)
+}
+
+/// The `fnv` of the body of the block whose markers are on `begin` and
+/// `end`, hashed as it is read rather than built first: the body
+/// [`read_block`] builds hashes the same.
+fn body_hash(lines: &[&str], begin: usize, end: usize) -> u64 {
+    let mut h = Fnv::new();
+    for (n, l) in lines[begin + 1..end].iter().enumerate() {
+        if n > 0 {
+            h.write("\n");
+        }
+        h.write(&unescape(l));
+    }
+    h.0
+}
+
+/// Read the block whose markers are on `begin` and `end`.
+fn read_block(lines: &[&str], begin: usize, end: usize, named: Option<&NamedResults>) -> SrcBlock {
+    let header_text = begin_src_header(lines[begin]).unwrap_or("");
+    let lang = lang_of(header_text).to_string();
+    let mut headers = Vec::new();
+    let (first, name) = affiliated(lines, begin, |h| headers.push(h));
+    let name = name.map(str::to_string);
     let mut header = HeaderArgs::default();
     for h in headers.iter().rev() {
         header.merge(&HeaderArgs::parse(h));
@@ -611,14 +687,239 @@ pub(crate) enum BlockKey {
 /// FNV-1a: stable across runs and builds, which `std`'s hasher is not —
 /// the key is stored, and outlives the instance that made it.
 fn fnv(text: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+    let mut h = Fnv::new();
+    h.write(text);
+    h.0
 }
 
+/// The unnamed blocks a [`find_by_keys`] could be asked for: for each body
+/// hash a key holds, the blocks of each language with that body, in order.
+/// A hash is already FNV, so it is its own hash, not hashed again.
+type Twins<'a> = HashMap<u64, Vec<(&'a str, Vec<usize>)>, BuildHasherDefault<Prehashed>>;
+
+/// A hasher for keys that are already hashes: the key is the hash.
+#[derive(Default)]
+struct Prehashed(u64);
+
+impl Hasher for Prehashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8) | u64::from(b);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+/// [`fnv`] fed a piece at a time: byte-wise, so the pieces hash as their
+/// concatenation does.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write(&mut self, text: &str) {
+        for b in text.bytes() {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
+/// The most lines, bytes and `#+` lines of a file [`find_by_keys`] is
+/// given in one events-seam call. Measured in the plugin's wasm, the split
+/// and the find cost about 360 fuel a short line (13 a byte of long ones)
+/// and 1,200 more a `#+` line. The three bounds hold the worst file within
+/// them (100,000 short lines, 20,000 of them markers) near 65M of the
+/// call's 100M, while a large prose file with a few blocks is read. Past any, a result is not written:
+/// the file cannot be read in one call, and an edit must be worked out from
+/// the text it lands on (`org-babel.md` §5.5).
+pub(crate) const FIND_LINES: usize = 100_000;
+/// See [`FIND_LINES`].
+pub(crate) const FIND_BYTES: usize = 3 << 20;
+/// See [`FIND_LINES`].
+pub(crate) const FIND_MARKERS: usize = 20_000;
+
+/// Whether at most `max` of `lines` could be a `#+` marker or keyword: the
+/// lines [`find_by_keys`] spends on, counted for a few fuel a line first.
+pub(crate) fn markers_within(lines: &[&str], max: usize) -> bool {
+    let mut n = 0;
+    for line in lines {
+        if keyword_initial(line).is_some() {
+            n += 1;
+            if n > max {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `text`'s lines, when there are at most `max_lines` of them in at most
+/// `max_bytes`: split no further than the bound, so a file past it costs
+/// no more than one at it.
+pub(crate) fn lines_within(text: &str, max_lines: usize, max_bytes: usize) -> Option<Vec<&str>> {
+    if text.len() > max_bytes {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().take(max_lines.saturating_add(1)).collect();
+    (lines.len() <= max_lines).then_some(lines)
+}
+
+/// The blocks `keys` name, each as [`Parsed::find`] finds it, without
+/// reading every block.
+///
+/// The full read costs thousands of fuel a block, almost all of it header
+/// arguments; finding a block by key needs none. One pass pairs each
+/// `#+begin_src` with its `#+end_src` exactly as the full read does and
+/// notes the first `#+RESULTS: <name>` of each name. Of the blocks, only
+/// those a key could name are looked at further (a named key's names; an
+/// unnamed key's language, whose bodies are hashed in place), and only the
+/// blocks found are read whole. Writing a result and placing the running
+/// signs find their blocks this way.
+pub(crate) fn find_by_keys(lines: &[&str], keys: &[BlockKey]) -> Vec<Option<SrcBlock>> {
+    let mut named: NamedResults = HashMap::new();
+    // `(begin, end, language)` of every block, in order.
+    let mut pairs: Vec<(usize, usize, &str)> = Vec::new();
+    let mut open: Option<(usize, &str)> = None;
+    for (i, &line) in lines.iter().enumerate() {
+        let Some((at, initial)) = keyword_initial(line) else {
+            continue;
+        };
+        // From the `#+` on, when the indentation before it is ASCII: what
+        // `trim_start` leaves, without trimming again.
+        let line = &line[at..];
+        let may_be = |c: u8| initial == 0 || initial | 0x20 == c;
+        match open {
+            None if may_be(b'b') => {
+                if let Some(header) = begin_src_header(line) {
+                    open = Some((i, lang_of(header)));
+                }
+            }
+            Some((begin, lang)) if may_be(b'e') && is_end_src(line) => {
+                pairs.push((begin, i, lang));
+                open = None;
+            }
+            _ => {}
+        }
+        if may_be(b'r') {
+            if let Some((hash, name)) = results_keyword(line) {
+                if !name.is_empty() {
+                    named.entry(name).or_insert((i, hash));
+                }
+            }
+        }
+    }
+    let names: HashSet<&str> = keys
+        .iter()
+        .filter_map(|k| match k {
+            BlockKey::Named(n) => Some(n.as_str()),
+            BlockKey::Anonymous { .. } => None,
+        })
+        .collect();
+    let mut langs: Vec<&str> = Vec::new();
+    let mut hashes: HashSet<u64, BuildHasherDefault<Prehashed>> = HashSet::default();
+    for k in keys {
+        if let BlockKey::Anonymous {
+            lang, body_hash, ..
+        } = k
+        {
+            if !langs.contains(&lang.as_str()) {
+                langs.push(lang);
+            }
+            hashes.insert(*body_hash);
+        }
+    }
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    // The unnamed blocks of each body hash a key holds, by language.
+    let mut twins: Twins = HashMap::default();
+    for (n, &(begin, end, lang)) in pairs.iter().enumerate() {
+        // Cheapest first: most blocks are no key's, and are let go of
+        // before their names are read.
+        let twin = langs
+            .contains(&lang)
+            .then(|| body_hash(lines, begin, end))
+            .filter(|h| hashes.contains(h));
+        let name = if twin.is_some() || !names.is_empty() {
+            affiliated(lines, begin, |_| {}).1
+        } else {
+            None
+        };
+        match (name, twin) {
+            (Some(name), _) => {
+                if names.contains(name) {
+                    by_name.entry(name).or_insert(n);
+                }
+            }
+            (None, Some(hash)) => {
+                let langs = twins.entry(hash).or_default();
+                match langs.iter_mut().find(|(l, _)| *l == lang) {
+                    Some((_, blocks)) => blocks.push(n),
+                    None => langs.push((lang, vec![n])),
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    keys.iter()
+        .map(|key| {
+            let n = match key {
+                BlockKey::Named(name) => by_name.get(name.as_str()).copied(),
+                BlockKey::Anonymous {
+                    lang,
+                    body_hash,
+                    ordinal,
+                    twins: was,
+                    line,
+                } => {
+                    let found = &twins
+                        .get(body_hash)?
+                        .iter()
+                        .find(|(l, _)| *l == lang.as_str())?
+                        .1;
+                    if found.len() as u32 == *was {
+                        found.get(*ordinal as usize).copied()
+                    } else {
+                        found
+                            .iter()
+                            .copied()
+                            .min_by_key(|&n| (pairs[n].0 as u32).abs_diff(*line))
+                    }
+                }
+            }?;
+            let (begin, end, _) = pairs[n];
+            Some(read_block(lines, begin, end, Some(&named)))
+        })
+        .collect()
+}
+
+/// Where `line`'s `#+` starts and the byte after it: what the `#+` tests
+/// are told apart by, so each line meets only the one it could pass.
+/// `(0, 0)` when the indentation is not all ASCII, where only the tests
+/// themselves can tell; `None` when no `#+` test could pass.
+fn keyword_initial(line: &str) -> Option<(usize, u8)> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    // `trim_start`'s whitespace, as far as it is ASCII.
+    while i < b.len() && matches!(b[i], 0x09..=0x0D | b' ') {
+        i += 1;
+    }
+    match b.get(i) {
+        Some(b'#') if b.get(i + 1) == Some(&b'+') => {
+            b.get(i + 2).copied().filter(|&c| c != 0).map(|c| (i, c))
+        }
+        Some(&c) if !c.is_ascii() => Some((0, 0)),
+        _ => None,
+    }
+}
 impl BlockKey {
     /// One string, for the store and for a confirm's single argument slot
     /// (design §2): `n:<name>` or `a:<hash>:<ordinal>:<twins>:<line>:<lang>`.
@@ -1348,6 +1649,128 @@ mod tests {
                 assert!(steps <= 2 * l.len() + 2, "budget {budget} never finishes");
             }
             assert_eq!(build.finish(), whole, "budget {budget}");
+        }
+    }
+
+    #[test]
+    fn the_language_is_the_first_word_unless_an_argument() {
+        for header in [
+            "",
+            " sh",
+            " sh :x 1",
+            "\tpython",
+            " :results none",
+            "  sh\t",
+            " \u{a0}sh",
+            " sh\u{a0}x",
+            " ész",
+            "\u{3000}",
+            " :",
+            " \x0bsh",
+        ] {
+            let by_words = header
+                .split_whitespace()
+                .next()
+                .filter(|w| !w.starts_with(':'))
+                .unwrap_or("");
+            assert_eq!(lang_of(header), by_words, "{header:?}");
+        }
+    }
+
+    #[test]
+    fn the_byte_compare_is_eq_ignore_ascii_case() {
+        let pattern = "#+_:abcdefghijklmnopqrstuvwxyz";
+        for c in (0u8..128).map(char::from).chain(['é', 'Ä', 'ſ', 'K']) {
+            for q in pattern.chars() {
+                let (text, lower) = (c.to_string(), q.to_string());
+                assert_eq!(
+                    starts_with_ci(&text, &lower),
+                    text.get(..1)
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&lower)),
+                    "{c:?} against {q:?}"
+                );
+            }
+        }
+        for text in [
+            "#+BEGIN_src sh",
+            "#+Begin_Src",
+            "#+begin_srcé",
+            "#+begin_sr",
+            "#+bégin_src",
+            "#+RESULTS:",
+            "#+results[ab]: x",
+            "#+resultsé",
+            "#+END_SRC",
+            "#+end-src",
+            "#+begın_src",
+        ] {
+            for marker in ["#+begin_src", "#+end_src", "#+results"] {
+                assert_eq!(
+                    starts_with_ci(text, marker),
+                    text.get(..marker.len())
+                        .is_some_and(|h| h.eq_ignore_ascii_case(marker)),
+                    "{text:?} against {marker:?}"
+                );
+            }
+        }
+        assert!(starts_with_ci("#+BEGIN_src sh", "#+begin_src"));
+        assert!(!starts_with_ci("#+begin", "#+begin_src"));
+        assert!(!starts_with_ci("#+begin\x7fsrc", "#+begin_src"));
+    }
+
+    /// Every key the full read makes finds the same block by the light
+    /// read, and so does each with its twin count stale (found by line),
+    /// over names shared, twins, escapes, a result kept elsewhere and an
+    /// unclosed block.
+    #[test]
+    fn finding_by_key_is_the_full_reads_find() {
+        let doc = format!(
+            "{NESTED}#+begin_src sh\ntwin\n#+end_src\n#+NAME: dup\n#+begin_src sh\nfirst\n\
+             #+end_src\n#+begin_src sh\ntwin\n#+end_src\n#+name: dup\n#+BEGIN_SRC sh :x 1\n\
+             ,* escaped\n#+END_SRC\n  #+begin_src python\n  twin\n  #+end_src\n#+begin_src sh\n,#+ unnamed\n#+end_src\n\u{3000}#+begin_src sh\nwide\n\u{a0}#+END_src\n\
+             #+begin_src\u{a0}sh\nnbsp\n#+end_src\n\t#+begin_src sh :x\ntab\n #+end_src\n\
+             #+begin_src sh\nnever closed\n"
+        );
+        let l = lines(&doc);
+        let full = Parsed::new(&l);
+        assert!(full.blocks.len() > 10);
+        let mut keys: Vec<BlockKey> = Vec::new();
+        for b in &full.blocks {
+            let key = full.key(b);
+            if let BlockKey::Anonymous {
+                lang,
+                body_hash,
+                ordinal,
+                twins,
+                line,
+            } = &key
+            {
+                for line in [*line, line + 1, line.saturating_sub(4), 0, 10_000] {
+                    keys.push(BlockKey::Anonymous {
+                        lang: lang.clone(),
+                        body_hash: *body_hash,
+                        ordinal: *ordinal,
+                        twins: twins + 1,
+                        line,
+                    });
+                }
+            }
+            keys.push(key);
+        }
+        keys.push(BlockKey::Named("nobody".into()));
+        keys.push(BlockKey::Anonymous {
+            lang: "sh".into(),
+            body_hash: 1,
+            ordinal: 0,
+            twins: 1,
+            line: 0,
+        });
+        let light = find_by_keys(&l, &keys);
+        for (key, found) in keys.iter().zip(&light) {
+            assert_eq!(found.as_ref(), full.find(key), "{}", key.encode());
+            // Alone, as a result's write asks.
+            let alone = find_by_keys(&l, std::slice::from_ref(key)).pop().flatten();
+            assert_eq!(alone.as_ref(), full.find(key), "alone: {}", key.encode());
         }
     }
 

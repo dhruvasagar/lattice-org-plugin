@@ -38,7 +38,7 @@ use super::parse::{self, Context, Doc, ElementKind, FlatSection, Headline};
 use super::sink::{self, Sink};
 use super::targets::Targets;
 use super::Host;
-use crate::babel::block::{BlockKey, Parsed};
+use crate::babel::block::{find_by_keys, BlockKey, Parsed};
 use crate::babel::results::{insertion_edit, Insertion};
 use crate::babel::run::RunRequest;
 use crate::lattice::plugin_host::host_services;
@@ -967,7 +967,8 @@ impl Run {
     /// the file.
     fn splice(&mut self, key: &str, body: &[String], insertion: Insertion) {
         let lines: Vec<&str> = self.text.lines().collect();
-        let Some(block) = BlockKey::decode(key).and_then(|k| Parsed::new(&lines).find(&k).cloned())
+        let Some(block) =
+            BlockKey::decode(key).and_then(|k| find_by_keys(&lines, &[k]).pop().flatten())
         else {
             return;
         };

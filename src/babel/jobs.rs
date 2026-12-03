@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use super::block::{BlockKey, Parsed};
+use super::block::{self, BlockKey};
 use super::results::{format, insertion_edit, Collection, Insertion};
 use super::run::{claim_key, RunRequest, RUN_PREFIX};
 use super::vars::{prelude, value_of_result, Binding, Value};
@@ -599,9 +599,19 @@ pub(crate) fn complete(job: Finished, outcome: Result<(), String>) {
 fn place(request: &RunRequest, output: &[String]) -> Result<Option<Effect>, String> {
     let text = host_services::buffer_text(request.buffer)
         .ok_or_else(|| "its buffer closed while it ran".to_string())?;
-    let lines: Vec<&str> = text.lines().collect();
+    let lines = block::lines_within(&text, block::FIND_LINES, block::FIND_BYTES)
+        .filter(|lines| block::markers_within(lines, block::FIND_MARKERS))
+        .ok_or_else(|| {
+            format!(
+                "the file is too large to write the result into (over {} lines, {} MB or {} \
+                 `#+` lines)",
+                block::FIND_LINES,
+                block::FIND_BYTES >> 20,
+                block::FIND_MARKERS
+            )
+        })?;
     let block = BlockKey::decode(&request.key)
-        .and_then(|k| Parsed::new(&lines).find(&k).cloned())
+        .and_then(|k| block::find_by_keys(&lines, &[k]).pop().flatten())
         .ok_or_else(|| "the block changed while it ran".to_string())?;
     let body = format(&request.results, output, request.min_block, &request.lang);
     let Some(e) = insertion_edit(
@@ -648,10 +658,19 @@ pub(crate) fn running_signs(buffer: u64) -> Vec<GutterDecoration> {
     let Some(text) = host_services::buffer_text(buffer) else {
         return Vec::new();
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let doc = Parsed::new(&lines);
-    keys.iter()
-        .filter_map(|k| doc.find(&BlockKey::decode(k.strip_prefix(&prefix)?)?))
+    // The decorations seam's budget is ten times the events seam's.
+    let Some(lines) = block::lines_within(&text, 10 * block::FIND_LINES, 10 * block::FIND_BYTES)
+        .filter(|lines| block::markers_within(lines, 10 * block::FIND_MARKERS))
+    else {
+        return Vec::new();
+    };
+    let keys: Vec<BlockKey> = keys
+        .iter()
+        .filter_map(|k| BlockKey::decode(k.strip_prefix(&prefix)?))
+        .collect();
+    block::find_by_keys(&lines, &keys)
+        .into_iter()
+        .flatten()
         .map(|b| {
             GutterDecoration::Sign(GutterSign {
                 line: b.begin_line,

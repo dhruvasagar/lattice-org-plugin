@@ -1141,8 +1141,8 @@ async fn the_yes_to_a_large_file_starts_its_run() {
 /// 20,000 blocks: handing the run over serialized, or letting go of its
 /// claims on the cancel, was more than one call's fuel. Every block is the
 /// same, so each is a twin of 19,999 others, which a key tells apart.
-/// `:results none`, so no result is written: writing one reads every block
-/// of the file in one call (not yet stepped), and the test is of the start.
+/// `:results none`, so no result is written: the test is of the start and
+/// the cancel, and each result is a read of the file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_twenty_thousand_block_run_starts() {
     let doc = format!(
@@ -1257,6 +1257,83 @@ async fn a_block_at_the_end_of_a_large_file_plans_in_steps() {
     press(&mut editor, "<C-c><C-c>");
     let confirm = confirm_raised(&mut editor).await;
     assert_eq!(confirm, "Run sh block \"b3999\"? (y/n)");
+}
+
+/// A file of nothing but blocks, `n` of them: each `echo <i>`.
+fn dense_doc(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("#+begin_src sh\necho {i}\n#+end_src\n"))
+        .collect()
+}
+
+/// Writing a result finds its block without reading every block: in a file
+/// of 9,000 blocks the full read was more than one call's fuel, and the
+/// result was lost to the trap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_is_written_into_a_file_of_nine_thousand_blocks() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = dense_doc(9_000);
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "false");
+    goto_line(&mut editor, 3 * 8_999 + 1);
+    press(&mut editor, "<C-c><C-c>");
+    settle(&mut editor, |e| text(e).ends_with("#+RESULTS:\n: 8999\n")).await;
+    assert!(signed_lines(&editor).await.is_empty(), "the run is over");
+}
+
+/// Past what one call can read, the result is not written, and the output
+/// is kept where the echo says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_too_large_to_place_is_kept_in_the_output() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let doc = dense_doc(21_000);
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "false");
+    goto_line(&mut editor, 1);
+    press(&mut editor, "<C-c><C-c>");
+    assert_eq!(
+        echoed(&mut editor, "too large").await,
+        "org: the file is too large to write the result into (over 100000 lines, 3 MB or 20000 \
+         `#+` lines) — :org-babel-output shows the sh block's output"
+    );
+    assert!(!text(&editor).contains("#+RESULTS:"));
+}
+
+/// A long file of prose costs the find almost nothing past its split: a
+/// result is written at the end of 60,000 lines (2.9 MB).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_is_written_at_the_end_of_a_long_file_of_prose() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let mut doc: String = (0..60_000)
+        .map(|i| format!("Line {i} of a long journal, as people keep them.\n"))
+        .collect();
+    doc.push_str("#+begin_src sh\necho end\n#+end_src\n");
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "false");
+    goto_line(&mut editor, 60_001);
+    press(&mut editor, "<C-c><C-c>");
+    settle(&mut editor, |e| text(e).ends_with("#+RESULTS:\n: end\n")).await;
+}
+
+/// The running sign of a block at the end of a file of 80,000 blocks: the
+/// full read the sign producer made was past the decorations seam's fuel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_sign_is_placed_in_a_file_of_eighty_thousand_blocks() {
+    require_component!();
+    let base = tempfile::tempdir().unwrap();
+    let mut doc = dense_doc(79_999);
+    doc.push_str("#+begin_src sh\nsleep 30\n#+end_src\n");
+    let (mut editor, _loader) = org_editor_with_languages(base.path(), &doc, &[("sh", "sh")]).await;
+    set_org_option(&mut editor, "babel.confirm", "false");
+    let last = 3 * 79_999;
+    goto_line(&mut editor, last + 1);
+    press(&mut editor, "<C-c><C-c>");
+    settle_signs(&mut editor, &[last]).await;
+    ex(&mut editor, "org-babel-cancel");
+    settle_signs(&mut editor, &[]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

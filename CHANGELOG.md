@@ -37,8 +37,9 @@
   file already uses.
 
 ### Changed
-- **Needs plugin API 0.8.0 (lattice with `open-prompt-payload.completion`).**
-  A lattice built for 0.7 does not load this version.
+- **Needs lattice 0.10.10 or later.** Org builds against plugin API 0.8.0,
+  which carries the prompt completion the tags prompt uses; an older editor
+  refuses org and says the version it needs.
 - **Babel's keys no longer wait for the plan.** `C-c C-c` in a source
   block, `C-c C-v b`, `C-c C-v s` and the confirm's `y` hand the work to
   org's background side and return at once. The prompt or the message

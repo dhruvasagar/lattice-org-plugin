@@ -66,9 +66,10 @@ fn the_component_carries_its_manifest() {
     assert_eq!(manifest.id, "org");
     assert_eq!(
         manifest.min_lattice,
-        Some((0, 10, 6)),
-        "option contributions need 0.10.6 (babel's option-bound process \
-         grants, `post-effects` and `mode_gates` 0.10.3; `llm-tools` 0.10.1)"
+        Some((0, 10, 10)),
+        "the tags prompt's completion list needs 0.10.10 (option \
+         contributions 0.10.6; babel's option-bound process grants, \
+         `post-effects` and `mode_gates` 0.10.3; `llm-tools` 0.10.1)"
     );
     let bound: Vec<String> = option_bound(&manifest)
         .into_iter()

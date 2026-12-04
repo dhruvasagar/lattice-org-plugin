@@ -51,8 +51,10 @@
 // `tree-sitter` every motion, text object and action gets a `none` tree handle
 // and org silently falls back to matching `*` at line starts (OT.4).
 //
-// `min_lattice` — option contributions (`accept-contributions`), which other
-// plugins add agenda files and templates through, are 0.10.6; `llm-tools`, the
+// `min_lattice` — a prompt's completion list (`open-prompt-payload.completion`,
+// plugin API 0.8.0), which the tags prompt completes from, is 0.10.10; option
+// contributions (`accept-contributions`), which other plugins add agenda files
+// and templates through, are 0.10.6; `llm-tools`, the
 // seam the assistant's tools are offered through, is 0.10.1; `ui.notify`,
 // which the roam scan reports through, 0.9.14.
 // Embedded manifests and option-bound grants came earlier, in 0.9.11 (0.9.10
@@ -85,7 +87,7 @@ capabilities = [
 editor_capabilities = ["tree-sitter"]
 mode_gates = { "org-babel-mode" = "org.babel.enabled", "org-export-mode" = "org.export.enabled" }
 exported_commands = ["org-agenda-command", "org-capture-menu"]
-min_lattice = "0.10.6"
+min_lattice = "0.10.10"
 "#
 );
 

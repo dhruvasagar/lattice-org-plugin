@@ -96,14 +96,6 @@ self_cell = "1"
 # so the published tarball actually contains the package.
 lattice-wit = "0.8.0"
 
-# TEMPORARY, until plugin API 0.8.0 is published: builds org against the local
-# lattice checkout's API crates, which carry `open-prompt-payload.completion`.
-# Removed when 0.8.0 is on crates.io.
-[patch.crates-io]
-lattice-wit = { path = "../lattice/crates/lattice-wit" }
-lattice-plugin-sdk = { path = "../lattice/crates/lattice-plugin-sdk" }
-lattice-plugin-sdk-derive = { path = "../lattice/crates/lattice-plugin-sdk-derive" }
-
 # Crates.io only, deliberately. A path dependency here would land in the BUILD
 # graph and stop `cargo build --release --target wasm32-wasip2` for anyone
 # without a lattice checkout — see `integration/Cargo.toml` for the whole

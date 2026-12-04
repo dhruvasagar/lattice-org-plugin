@@ -89,9 +89,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-plugin-sdk"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4f868cb931bf3b2e3b1b333c7d61f8b40de38c33606e3bf3ac0df368103fac3"
+version = "0.8.0"
 dependencies = [
  "lattice-plugin-sdk-derive",
  "rmp-serde",
@@ -101,9 +99,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-plugin-sdk-derive"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26d61f5ea6dea6abb7f465382f6368918105e1d5905e93ac700d942e684ad522"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -112,9 +108,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-wit"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c279bcffbe7e48eef419f53031cbd6c02327e774e765eceda2b5c43c70ad89e2"
+version = "0.8.0"
 
 [[package]]
 name = "leb128fmt"

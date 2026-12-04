@@ -30,8 +30,15 @@
 - **Notes on allowed values.** `[[org.property-value-notes]]` (`property`,
   `value`, `note`) shows a line of explanation beside a value in the
   `:org-set-property` picker.
+- **Tag completion.** `<Tab>` in the tags prompt (`C-c C-q`, `<leader>o:`)
+  completes the tag at the cursor from `org.tag-alist` — written in
+  `#+TAGS:` syntax, so an emacs `org-tag-alist` pastes unchanged — or from
+  the file's own `#+TAGS:` lines, which replace it, and from the tags the
+  file already uses.
 
 ### Changed
+- **Needs plugin API 0.8.0 (lattice with `open-prompt-payload.completion`).**
+  A lattice built for 0.7 does not load this version.
 - **Babel's keys no longer wait for the plan.** `C-c C-c` in a source
   block, `C-c C-v b`, `C-c C-v s` and the confirm's `y` hand the work to
   org's background side and return at once. The prompt or the message

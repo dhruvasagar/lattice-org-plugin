@@ -310,8 +310,15 @@ async fn apply_renderer_effects(editor: &mut Editor, out: lattice_host::dispatch
                 initial,
                 on_submit_action,
                 buffer_name,
+                completion,
             } => {
-                editor.open_prompt_line(prompt, initial, on_submit_action, buffer_name);
+                editor.open_prompt_line(
+                    prompt,
+                    initial,
+                    on_submit_action,
+                    buffer_name,
+                    completion.map(|c| *c),
+                );
             }
             // TK.6: an edit an action produced is pushed onto `out.effects`
             // for the RENDERER to re-dispatch (`Action::ApplyEdit`, whose
@@ -425,7 +432,7 @@ async fn submit_prompt(editor: &mut Editor, text: &str) {
     // Re-open with the text seeded: `open_prompt_line` writes `initial` into
     // the prompt buffer and submit reads that buffer's first line, so this is
     // the value the user would have typed.
-    editor.open_prompt_line("".to_string(), text.to_string(), action, name);
+    editor.open_prompt_line("".to_string(), text.to_string(), action, name, None);
     let mut out = lattice_host::dispatch::DispatchOutcome::default();
     editor.do_prompt_line_submit(&mut out);
     apply_renderer_effects(editor, out).await;

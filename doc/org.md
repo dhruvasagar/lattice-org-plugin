@@ -761,6 +761,29 @@ title when there is none, and removed when you clear the tags — and
 creating it at the very top if there is none. That drawer is where an
 org-roam note keeps its `:ID:`, aliases and properties.
 
+### Tag completion
+
+In the tags prompt, `<Tab>` completes the tag at the cursor — the one after
+the last `:` — from the tags you have declared and the ones the file already
+uses. One match is put in outright; several are listed, and `<Tab>` moves
+through them, as on the `:` line.
+
+Declare the tags in `org.tag-alist`, one line per element in `#+TAGS:`
+syntax, as emacs' `org-tag-alist` would be written in a file:
+
+```toml
+[org]
+tag-alist = [
+  "{ @errand(e) @office(o) @home(H) }",
+  "health(h) psychology(p) work(w)",
+]
+```
+
+A file's own `#+TAGS:` lines replace the option for that file, and an empty
+`#+TAGS:` turns it off. Groups and fast keys are accepted, so an emacs
+declaration pastes unchanged, but the prompt does not act on them: it
+completes tags as you type rather than selecting them a key at a time.
+
 ### Allowed values
 
 A property can be given a fixed vocabulary, as in emacs: `NAME_ALL` lists the

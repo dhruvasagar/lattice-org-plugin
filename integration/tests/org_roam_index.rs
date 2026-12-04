@@ -123,8 +123,15 @@ fn apply_renderer_effects(editor: &mut Editor, out: lattice_host::dispatch::Disp
                 initial,
                 on_submit_action,
                 buffer_name,
+                completion,
             } => {
-                editor.open_prompt_line(prompt, initial, on_submit_action, buffer_name);
+                editor.open_prompt_line(
+                    prompt,
+                    initial,
+                    on_submit_action,
+                    buffer_name,
+                    completion.map(|c| *c),
+                );
             }
             lattice_grammar::Effect::ApplyEdit {
                 target,
@@ -1284,8 +1291,15 @@ fn apply_accept_effects(editor: &mut Editor, out: lattice_host::dispatch::Dispat
                 initial,
                 on_submit_action,
                 buffer_name,
+                completion,
             } => {
-                editor.open_prompt_line(prompt, initial, on_submit_action, buffer_name);
+                editor.open_prompt_line(
+                    prompt,
+                    initial,
+                    on_submit_action,
+                    buffer_name,
+                    completion.map(|c| *c),
+                );
             }
             // OR.7c: the insert picker's whole payload. `handle_effect` DEFERS
             // an `ApplyEdit` onto `next_actions` for the renderer to
@@ -2008,6 +2022,7 @@ async fn goto_date_without_one_prompts_and_the_submit_opens_the_day() {
         "2025-11-04".to_string(),
         action,
         editor.pending_prompt_buffer_name.clone(),
+        None,
     );
     let mut out = lattice_host::dispatch::DispatchOutcome::default();
     editor.do_prompt_line_submit(&mut out);
@@ -3040,7 +3055,7 @@ async fn submit_roam_question(editor: &mut Editor, text: &str) {
         .clone()
         .expect("a question prompt is open");
     let name = editor.pending_prompt_buffer_name.clone();
-    editor.open_prompt_line(String::new(), text.to_string(), action, name);
+    editor.open_prompt_line(String::new(), text.to_string(), action, name, None);
     let mut out = lattice_host::dispatch::DispatchOutcome::default();
     editor.do_prompt_line_submit(&mut out);
     apply_accept_effects(editor, out);

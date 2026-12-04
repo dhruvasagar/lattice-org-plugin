@@ -208,9 +208,16 @@ fn apply_effects(editor: &mut Editor, out: lattice_host::dispatch::DispatchOutco
                 initial,
                 on_submit_action,
                 buffer_name,
+                completion,
             } => {
                 seen_initial = initial.clone();
-                editor.open_prompt_line(prompt, initial, on_submit_action, buffer_name);
+                editor.open_prompt_line(
+                    prompt,
+                    initial,
+                    on_submit_action,
+                    buffer_name,
+                    completion.map(|c| *c),
+                );
             }
             // A menu build is a guest call parked on the async-landed wake, so
             // the caller settles it after applying this.
@@ -261,7 +268,7 @@ fn submit_prompt(editor: &mut Editor, text: &str) {
     // Re-open with the text seeded: `open_prompt_line` writes `initial` into
     // the prompt buffer and submit reads that buffer's first line, so this is
     // the value the user would have typed.
-    editor.open_prompt_line(String::new(), text.to_string(), action, name);
+    editor.open_prompt_line(String::new(), text.to_string(), action, name, None);
     let mut out = lattice_host::dispatch::DispatchOutcome::default();
     editor.do_prompt_line_submit(&mut out);
     apply_effects(editor, out);
@@ -1577,13 +1584,14 @@ fn invoke_once(editor: &mut Editor, name: &str) -> String {
                 initial,
                 on_submit_action,
                 buffer_name,
-            } => prompt = Some((p, initial, on_submit_action, buffer_name)),
+                completion,
+            } => prompt = Some((p, initial, on_submit_action, buffer_name, completion)),
             _ => {}
         }
     }
     let landed = text(editor);
-    if let Some((p, initial, action, name)) = prompt {
-        editor.open_prompt_line(p, initial, action, name);
+    if let Some((p, initial, action, name, completion)) = prompt {
+        editor.open_prompt_line(p, initial, action, name, completion.map(|c| *c));
     }
     landed
 }
@@ -2223,4 +2231,98 @@ fn settle_budget(base: usize) -> usize {
         .filter(|v| *v > 0)
         .unwrap_or(10);
     base.saturating_mul(scale)
+}
+
+// ── Tag completion in the tags prompt ───────────────────────────────────────
+
+/// The candidates the open prompt is showing.
+fn shown(editor: &Editor) -> Vec<String> {
+    editor
+        .completion_state
+        .as_ref()
+        .map(|s| s.candidates.iter().map(|c| c.raw.text.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Press keys in the open prompt, applying what they produce. `press_raw`,
+/// not `press`: a prompt key has run by the time the chord resolves.
+fn type_in_prompt(editor: &mut Editor, keys: &str) {
+    let out = press_raw(editor, keys);
+    apply_effects(editor, out);
+}
+
+/// `org.tag-alist` is the vocabulary when the file declares none, written as
+/// the user's emacs `org-tag-alist` reads in `#+TAGS:` syntax; the tags the
+/// file already uses are offered beside it. `<Tab>` completes the tag at the
+/// cursor, after the ones already there, and submitting writes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tags_prompt_completes_from_the_vocabulary_and_the_files_tags() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let mut editor = org_editor(base.path(), "* Note :work:\n* Other :misc:\n").await;
+    editor
+        .config
+        .parse_and_set_command("org.tag-alist={ @home(h) @office(o) } health(e) psychology(p)")
+        .expect("the plugin registered `org.tag-alist`");
+
+    goto_line(&mut editor, 0);
+    type_in_prompt(&mut editor, "<C-c><C-q>");
+    assert_eq!(
+        editor.prompt_line_text(),
+        ":work:",
+        "pre-filled with the entry's tags"
+    );
+
+    // An empty word lists everything: the vocabulary and the file's tags.
+    editor.cursor.byte = editor.prompt_line_text().len() as u32;
+    type_in_prompt(&mut editor, "<Tab>");
+    let mut all = shown(&editor);
+    all.sort();
+    assert_eq!(
+        all,
+        vec!["@home", "@office", "health", "misc", "psychology", "work"]
+    );
+    type_in_prompt(&mut editor, "<Esc>");
+    assert_eq!(editor.prompt_line_text(), ":work:");
+
+    // One match is put in outright, as the word after the last `:`.
+    type_in_prompt(&mut editor, "ps<Tab>");
+    assert_eq!(editor.prompt_line_text(), ":work:psychology");
+
+    type_in_prompt(&mut editor, "<CR>");
+    assert_eq!(
+        text(&editor),
+        "* Note :work:psychology:\n* Other :misc:\n",
+        "the completed tags are written"
+    );
+}
+
+/// A file's own `#+TAGS:` replaces the option, and the file-level prompt
+/// above the first headline completes from it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_files_tags_line_replaces_the_option() {
+    if org_plugin_wasm().is_none() {
+        eprintln!("skipping: component not built");
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let mut editor = org_editor(base.path(), "#+TAGS: seed sprout\n\n* Note\n").await;
+    editor
+        .config
+        .parse_and_set_command("org.tag-alist=health work")
+        .expect("the plugin registered `org.tag-alist`");
+
+    goto_line(&mut editor, 1);
+    type_in_prompt(&mut editor, "<C-c><C-q>");
+    type_in_prompt(&mut editor, "<Tab>");
+    let mut all = shown(&editor);
+    all.sort();
+    assert_eq!(
+        all,
+        vec!["seed", "sprout"],
+        "the option's tags are not offered"
+    );
 }

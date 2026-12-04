@@ -100,8 +100,8 @@ min_lattice = "0.10.6"
 // both exports. Nothing in lattice changes to allow it.
 //
 // Three details, each of which is a build error if missed:
-//   * `include` needs the VERSION (`@0.7.0`) — the resolver knows
-//     `lattice:plugin-host@0.7.0`, not `lattice:plugin-host`.
+//   * `include` needs the VERSION (`@0.8.0`) — the resolver knows
+//     `lattice:plugin-host@0.8.0`, not `lattice:plugin-host`.
 //   * `generate_all` — without it wit-bindgen demands a `with` mapping for
 //     every interface reached through the include.
 //   * the inline package needs its own name, distinct from lattice's.
@@ -109,17 +109,17 @@ wit_bindgen::generate!({
     inline: r#"
         package lattice:org-plugin@0.1.0;
         world org-plugin {
-            include lattice:plugin-host/language-plugin@0.7.0;
-            include lattice:plugin-host/help-plugin@0.7.0;
-            include lattice:plugin-host/modes-plugin@0.7.0;
-            include lattice:plugin-host/grammar-plugin@0.7.0;
-            include lattice:plugin-host/config-plugin@0.7.0;
-            include lattice:plugin-host/media-plugin@0.7.0;
+            include lattice:plugin-host/language-plugin@0.8.0;
+            include lattice:plugin-host/help-plugin@0.8.0;
+            include lattice:plugin-host/modes-plugin@0.8.0;
+            include lattice:plugin-host/grammar-plugin@0.8.0;
+            include lattice:plugin-host/config-plugin@0.8.0;
+            include lattice:plugin-host/media-plugin@0.8.0;
             // OM.A1: the agenda seam. Its three exports (`extensions` /
             // `begin` / `scan`) sit at WORLD level, so they land on the same
             // `Guest` trait as `register-languages` rather than behind an
             // interface — which is why they read differently below.
-            include lattice:plugin-host/scanned-excerpt-source-plugin@0.7.0;
+            include lattice:plugin-host/scanned-excerpt-source-plugin@0.8.0;
             // OM.11: refile's target list. NOT `include
             // picker-source-plugin` — that world also imports `logging`, and
             // a component's imports must ALL be satisfiable on EVERY seam's
@@ -128,14 +128,14 @@ wit_bindgen::generate!({
             // "no logging reachable from the grammar hot path" invariant is
             // structural rather than a matter of discipline. Declaring only
             // what the source actually uses keeps it that way.
-            import lattice:plugin-host/host-services@0.7.0;
+            import lattice:plugin-host/host-services@0.8.0;
             // TK.3: one theme element per TODO state. NOT `include
             // theme-plugin` — that world imports `logging` too, and this
             // component is instantiated against the grammar seam's sync
             // linker where `logging` is absent. Same scar as the three
             // seams below; the export sits at world level, so it lands on
             // the same `Guest` trait as `register-languages`.
-            import lattice:plugin-host/theme@0.7.0;
+            import lattice:plugin-host/theme@0.8.0;
             export register-theme-elements: func();
             // OA.30: the agenda's bulk marks paint into the gutter. Two
             // seams, both exported BARE for the scar the comments above
@@ -146,16 +146,16 @@ wit_bindgen::generate!({
             // deliberately absent. `signs` declares what a mark looks like,
             // once; `decorations` says which lines carry one, on every
             // refresh.
-            import lattice:plugin-host/signs@0.7.0;
+            import lattice:plugin-host/signs@0.8.0;
             export register-signs: func();
-            export lattice:plugin-host/decorations@0.7.0;
+            export lattice:plugin-host/decorations@0.8.0;
             // OR.5b: the registry a picker plugin declares its sources
             // through. NOT `include picker-source-plugin` — that world also
             // imports `logging`, and this component is instantiated against
             // the grammar seam's sync linker where `logging` is absent. Same
             // scar as the seams below.
-            import lattice:plugin-host/picker-registry@0.7.0;
-            export lattice:plugin-host/picker-source@0.7.0;
+            import lattice:plugin-host/picker-registry@0.8.0;
+            export lattice:plugin-host/picker-source@0.8.0;
             export register-picker-sources: func();
             // MV.3: the agenda is org's view, so org declares it. NOT
             // `include multibuffer-view-plugin` — that world imports
@@ -165,8 +165,8 @@ wit_bindgen::generate!({
             // deliberately absent. Same scar as the seams above: OC.2 added
             // one `logging::log` call and the WHOLE plugin stopped
             // instantiating.
-            import lattice:plugin-host/multibuffer-view-registry@0.7.0;
-            export lattice:plugin-host/multibuffer-view-source@0.7.0;
+            import lattice:plugin-host/multibuffer-view-registry@0.8.0;
+            export lattice:plugin-host/multibuffer-view-source@0.8.0;
             export register-multibuffer-views: func();
             // OR.7: org-roam nodes inside an `[[…]]` link. NOT `include
             // completion-source-plugin` — that world imports `logging` too,
@@ -174,7 +174,7 @@ wit_bindgen::generate!({
             // EVERY linker it is instantiated against, including the grammar
             // seam's sync one where `logging` is deliberately absent. Same
             // scar as `picker-source` and `transient-source` above.
-            export lattice:plugin-host/completion-source@0.7.0;
+            export lattice:plugin-host/completion-source@0.8.0;
             // OC.3: the capture menu. Exported bare for the SAME reason
             // `picker-source` is — `transient-source-plugin` imports
             // `logging` and `project`, and an import a component declares
@@ -184,7 +184,7 @@ wit_bindgen::generate!({
             // constraint: OC.2 added one `logging::log` call, the component
             // started importing `logging`, and the WHOLE plugin stopped
             // instantiating.
-            export lattice:plugin-host/transient-source@0.7.0;
+            export lattice:plugin-host/transient-source@0.8.0;
             // OC.6: the clock's async side. NOT `include events-plugin` — that
             // world also imports `logging` and `project`, and every import a
             // component declares must be satisfiable on EVERY linker it is
@@ -199,10 +199,10 @@ wit_bindgen::generate!({
             // neither a wake nor a modeline context. That is where "the clock's
             // session is off the keystroke path" (design D6) is actually
             // enforced.
-            import lattice:plugin-host/events@0.7.0;
-            import lattice:plugin-host/ui@0.7.0;
-            use lattice:plugin-host/types@0.7.0.{event};
-            use lattice:plugin-host/events@0.7.0.{wake-id};
+            import lattice:plugin-host/events@0.8.0;
+            import lattice:plugin-host/ui@0.8.0;
+            use lattice:plugin-host/types@0.8.0.{event};
+            use lattice:plugin-host/events@0.8.0.{wake-id};
             export register-events: func();
             export on-event: func(handler: u32, ev: event);
             export on-wake: func(id: wake-id);
@@ -210,7 +210,7 @@ wit_bindgen::generate!({
             // call reads through, is imported above; the host makes this
             // seam's store read-only whatever the fs grant says, so a tool
             // proposes edits rather than writing them.
-            export lattice:plugin-host/llm-tools@0.7.0;
+            export lattice:plugin-host/llm-tools@0.8.0;
         }
     "#,
     path: "wit",
@@ -260,6 +260,7 @@ mod allowed_values;
 mod complete;
 mod filetags;
 mod planning;
+mod tag_vocabulary;
 // OE.1: an entry's `:PROPERTIES:` drawer — where it starts, and the edit that
 // writes one key of it without disturbing the others.
 mod properties;
@@ -1893,6 +1894,18 @@ impl Guest for Component {
              \x20 \"STATUS_ALL seed draft evergreen\"\n\n\
              An entry's, its ancestors', or its file's own `NAME_ALL` wins. \
              `:ETC` among the values allows others too.",
+        );
+        // Org's `org-tag-alist`, each element in `#+TAGS:` syntax, so a pasted
+        // `#+TAGS:` line keeps its meaning.
+        let _ = crate::config_shape::register_option::<Vec<String>>(
+            "tag-alist",
+            &Vec::new(),
+            "Tags `:org-set-tags` offers for completion, in `#+TAGS:` \
+             syntax, one line per element:\n\n\
+             \x20 \"{ @home(h) @office(o) } health(e) work(w)\"\n\n\
+             A file's own `#+TAGS:` lines replace these; an empty one turns \
+             them off. The tags a file already uses are offered too. Group \
+             markers and fast keys are accepted and read past.",
         );
         let _ = crate::config_shape::register_option::<allowed_values::DeclaredNotes>(
             "property-value-notes",
@@ -5321,6 +5334,7 @@ fn start_question_flow(
             // a growing answer list through `buffer-name` would be exactly the
             // "bespoke codec" this design rejected keeping.
             buffer_name: None,
+            completion: None,
         },
     )]
 }
@@ -5351,6 +5365,7 @@ fn capture_question_submit(ctx: &ActionContext) -> Vec<Effect> {
                 initial: String::new(),
                 on_submit_action: "org-capture-question-submit".to_string(),
                 buffer_name: None,
+                completion: None,
             },
         )];
     }
@@ -9175,6 +9190,7 @@ fn note_prompt_for(from: &str, to: &str) -> Vec<Effect> {
             initial: String::new(),
             on_submit_action: "org-todo-note-submit".to_string(),
             buffer_name: None,
+            completion: None,
         },
     )]
 }
@@ -9271,6 +9287,18 @@ fn set_tags_prompt(
     tree: Option<&TreeSnapshot>,
 ) -> Vec<Effect> {
     let line = |n: u32| doc.line(n);
+    let keywords = todo_keywords();
+    // Read once per prompt, not per key: the host completes from the list.
+    let completion = || {
+        Some(lattice::plugin_host::types::PromptCompletion {
+            values: tag_vocabulary::candidates(
+                tag_vocabulary::declared(&line),
+                &string_list("tag-alist"),
+                tag_vocabulary::used(&line, &keywords),
+            ),
+            separators: ": ".to_string(),
+        })
+    };
     let hl = headline::Headlines::new(tree, &line, doc.line_count());
     let Some((start, _)) = hl.enclosing(ctx.cursor.line) else {
         // Above the first headline the tags are the file's.
@@ -9283,10 +9311,10 @@ fn set_tags_prompt(
                 initial: filetags::current(&line),
                 on_submit_action: "org-set-tags-submit".to_string(),
                 buffer_name: None,
+                completion: completion(),
             },
         )];
     };
-    let keywords = todo_keywords();
     let initial = doc
         .line(start)
         .and_then(|t| todo::parse(&t, &keywords).map(|h| todo::tags_string(&h)))
@@ -9297,6 +9325,7 @@ fn set_tags_prompt(
             initial,
             on_submit_action: "org-set-tags-submit".to_string(),
             buffer_name: None,
+            completion: completion(),
         },
     )]
 }
@@ -9727,6 +9756,7 @@ fn plan_prompt(
             initial: target.existing(field),
             on_submit_action: on_submit.to_string(),
             buffer_name: None,
+            completion: None,
         },
     )]
 }
@@ -9825,6 +9855,7 @@ fn set_property_prompt(
             initial: String::new(),
             on_submit_action: "org-set-property-key".to_string(),
             buffer_name: None,
+            completion: None,
         },
     )]
 }
@@ -9847,6 +9878,7 @@ fn set_property_value_prompt(args: &Args) -> Vec<Effect> {
             // The smuggle slot (OC.3a). The value hop reads it as the SECOND
             // argument, beside the text the user typed.
             buffer_name: Some(key),
+            completion: None,
         },
     )]
 }
@@ -10557,6 +10589,7 @@ impl GrammarCallbacks for Component {
                         initial: String::new(),
                         on_submit_action: "org-agenda-filter-submit".to_string(),
                         buffer_name: None,
+                        completion: None,
                     },
                 )])
             }
@@ -11323,6 +11356,7 @@ impl GrammarCallbacks for Component {
                         initial: roam_dailies::Date::from_now(&clock_now()).title(),
                         on_submit_action: "org-roam-dailies-goto-date-submit".to_string(),
                         buffer_name: None,
+                        completion: None,
                     },
                 )],
             }),
@@ -13095,6 +13129,7 @@ fn roam_title_prompt(key: &str, prompt: &str) -> Vec<Effect> {
             initial: String::new(),
             on_submit_action: "org-roam-capture-title-submit".to_string(),
             buffer_name: (!key.is_empty()).then(|| key.to_string()),
+            completion: None,
         },
     )]
 }

@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.2 — 2026-12-04
+
+Builds against `lattice:plugin-host@0.8.x` (lattice-wit 0.8.0).
 
 ### Added
 - **Capture into the note you are in.** A roam template with

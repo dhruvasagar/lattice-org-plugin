@@ -475,3 +475,100 @@ fn settle_budget(base: usize) -> usize {
         .unwrap_or(10);
     base.saturating_mul(scale)
 }
+
+/// [`write_org_plugin_dir`] plus a grant on `notes`, which watching the
+/// agenda's files needs: the host only watches inside a plugin's grant.
+fn write_org_plugin_dir_granting(root: &std::path::Path, wasm: &[u8], notes: &std::path::Path) {
+    let dir = root.join("org");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        format!(
+            "id = \"org\"\nprovides = [\"scanned-excerpt-source\", \
+             \"multibuffer-view-source\", \"modes\", \"grammar\", \"language\", \
+             \"help\", \"config\", \"media\", \"events\"]\n\
+             capabilities = [\"fs:write:{}\"]\n\
+             default_mode = \"org-todo-mode\"\n",
+            notes.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("component.wasm"), wasm).unwrap();
+}
+
+/// **An open agenda follows its files.** A file changed outside lattice — a
+/// sync daemon, a `git pull`, another editor — re-scans the open agenda with
+/// nothing pressed. Before, the view kept its old rows until `gr`, and stale
+/// rows look exactly like current ones.
+///
+/// The roots come from `org.agenda-files`, the configured path, because that is
+/// what the watch follows. And the new task arrives in a NEW file, which is
+/// what a sync from another machine most often brings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_agenda_refreshes_when_its_files_change_outside_lattice() {
+    let Some(wasm) = org_plugin_wasm() else {
+        eprintln!("skipping: component not built (cargo build --release --target wasm32-wasip2)");
+        return;
+    };
+
+    let base = tempfile::tempdir().unwrap();
+    let plugins_dir = base.path().join("plugins");
+    let notes = base.path().join("notes");
+    write_corpus(&notes);
+    write_org_plugin_dir_granting(&plugins_dir, &wasm, &notes);
+
+    let mut editor = boot_sealed_editor();
+    assert_eq!(
+        loader_over_editor(&editor, base.path())
+            .discover_and_load(&plugins_dir, TrustTier::Bundled)
+            .await,
+        1,
+        "the org component loads"
+    );
+    editor.handle_effect(lattice_grammar::Effect::SetOption {
+        spec: format!("org.agenda-files={}", notes.display()),
+    });
+
+    let view = match open_org_agenda(&mut editor, &lattice_grammar::Args::None) {
+        lattice_mode::ProviderViewOutcome::Opened { view, .. } => view,
+        other => panic!("the agenda declined: {other:?}"),
+    };
+    let mb = editor
+        .services
+        .get::<MultibufferRegistryHandle>()
+        .map(|h| (*h).clone())
+        .expect("the multibuffer registry is a boot service");
+    let _ = settle_agenda(&mb, view).await;
+    let before = settle_rows(&mut editor, &mb, view, |rows| {
+        rows.iter().any(|r| r.contains("Still to do"))
+    })
+    .await;
+    assert!(
+        before.iter().any(|r| r.contains("Still to do")),
+        "the agenda opened on the configured files: {before:?}"
+    );
+
+    // Let the activation event reach the guest and the watch arm before the
+    // write, or the watcher has nothing armed to report it.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    std::fs::write(
+        notes.join("synced.org"),
+        format!("* TODO Arrived by sync\n  SCHEDULED: <{}>\n", ymd(0)),
+    )
+    .unwrap();
+
+    // Nothing pressed: the tick is driven, as the editor's wake would.
+    let after = settle_rows(&mut editor, &mb, view, |rows| {
+        rows.iter().any(|r| r.contains("Arrived by sync"))
+    })
+    .await;
+    assert!(
+        after.iter().any(|r| r.contains("Arrived by sync")),
+        "the open agenda must re-scan when a file in it changes on disk: {after:?}"
+    );
+    assert!(
+        after.iter().any(|r| r.contains("Still to do")),
+        "…keeping what it already showed: {after:?}"
+    );
+}

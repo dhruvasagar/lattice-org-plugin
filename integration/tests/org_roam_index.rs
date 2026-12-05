@@ -533,6 +533,98 @@ async fn a_new_note_is_indexed_without_a_keypress() {
     assert_eq!(index.node("LATE-FFFF").unwrap().title, "Written Later");
 }
 
+/// **A sync lands many notes at once.** A `git pull`, or a sync daemon like
+/// dropgitbox fast-forwarding a second machine's edits, reaches the watcher as
+/// one coalesced event carrying every path it touched.
+///
+/// The watcher used to index that whole event in one guest call. That is the
+/// cold scan's trap with a different trigger: past the ~1 s epoch deadline the
+/// plugin is quarantined, and the index silently stops updating. This writes
+/// a burst several budgets wide AFTER boot, so the watcher's path is the one
+/// under test and the cold scan is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_burst_is_indexed_without_trapping() {
+    let base = tempfile::tempdir().unwrap();
+    let corpus = base.path().join("roam");
+    write_corpus(&corpus);
+    let Some((index, _editor)) = index_corpus_with_editor(base.path(), &corpus).await else {
+        eprintln!("SKIP: org component not built");
+        return;
+    };
+    assert!(settle(|| index.node("FILE-AAAA").is_some()).await);
+
+    // Into a subdirectory as well as the root, the way a synced tree arrives.
+    //
+    // Sized like real notes, not like a fixture. A three-line note indexes in
+    // well under a millisecond, so a burst of those fits one call and passes
+    // against the version that trapped; what crosses the deadline is many
+    // notes with real outlines. Each has forty headlines, every fourth one a
+    // node of its own, and links between them.
+    const FILES: usize = 400;
+    let synced = corpus.join("synced");
+    std::fs::create_dir_all(&synced).unwrap();
+    for i in 0..FILES {
+        let dir = if i % 2 == 0 { &corpus } else { &synced };
+        let mut text = format!(
+            ":PROPERTIES:\n:ID:       SYNC-{i:03}\n:END:\n#+title: Pulled Note {i}\n#+filetags: :sync:\n\n"
+        );
+        for h in 0..40 {
+            text.push_str(&format!("* TODO Heading {h} of note {i} :work:\n"));
+            if h % 4 == 0 {
+                text.push_str(&format!(
+                    ":PROPERTIES:\n:ID:       SYNC-{i:03}-H{h:02}\n:END:\n"
+                ));
+            }
+            text.push_str(&format!(
+                "Some prose about heading {h}, linking [[id:SYNC-{:03}][another note]].\n\
+                 - a list item\n- another\n\n** Sub heading {h}\nMore text here.\n\n",
+                (i + 1) % FILES
+            ));
+        }
+        std::fs::write(dir.join(format!("pulled{i:03}.org")), text).unwrap();
+    }
+
+    // Every file node and every headline node: forty headlines, every fourth
+    // one an `:ID:`, so ten headline nodes and the file's own per note.
+    const NODES: usize = FILES * 11;
+    let mut ok = false;
+    for _ in 0..settle_budget(600) {
+        if (0..FILES).all(|i| index.node(&format!("SYNC-{i:03}")).is_some())
+            && index
+                .nodes()
+                .iter()
+                .filter(|n| n.id.starts_with("SYNC-"))
+                .count()
+                == NODES
+        {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        ok,
+        "every pulled note must reach the index and the picker's blob; got {} of {NODES} \
+         nodes in the blob",
+        index
+            .nodes()
+            .iter()
+            .filter(|n| n.id.starts_with("SYNC-"))
+            .count()
+    );
+
+    // Still alive. A quarantined plugin would not see this one.
+    std::fs::write(
+        corpus.join("after.org"),
+        ":PROPERTIES:\n:ID: AFTER-SYNC\n:END:\n#+title: After The Sync\n",
+    )
+    .unwrap();
+    assert!(
+        settle(|| index.node("AFTER-SYNC").is_some()).await,
+        "the watcher still works after the burst"
+    );
+}
+
 /// **The case a cache-shaped design forgets.** A node deleted from a file
 /// leaves the index — from `n/<id>`, from `nodes`, and from every `b/<id>` that
 /// named it. Without the last one a backlinks view cites a note that no longer

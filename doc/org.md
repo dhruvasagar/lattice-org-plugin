@@ -1397,6 +1397,22 @@ read. `<Tab>` collapses a block from there. Emacs binds `<Tab>` in the agenda to
 "go to this entry" instead; that is on `g TAB` here, which is where
 evil-org-agenda also puts it.
 
+### It follows your files
+
+An open agenda **re-scans itself** when one of its files changes outside
+lattice: a `git pull`, a sync tool bringing in another machine's edits, emacs
+running alongside. It is the same re-scan as `gr`: it keeps the span and
+filters, it does not move focus, and it leaves unsaved buffers alone. Your own
+`:w` does not trigger it, so the view does not reshuffle while you work from it.
+
+It follows the files in `org.agenda-files`. An agenda opened over a different
+folder (`:org-agenda ~/elsewhere`) or over the project root still needs `gr`.
+Turn it off with `:set org.agenda-auto-refresh=false`.
+
+Files open in a buffer reload by themselves through `autoread`, and capture,
+refile and the clock read the file when you use them. So everything else org
+does already sees what a sync brought in.
+
 ### Marking rows, and acting on all of them
 
 `m` marks the row under the cursor and steps down one, so marking a run is

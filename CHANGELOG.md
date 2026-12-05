@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **An open agenda follows its files.** When a file in `org.agenda-files`
+  changes outside lattice (a `git pull`, a sync tool, emacs), the open
+  agenda re-scans itself, the same as `gr`, without a keypress. Your own
+  saves do not trigger it. `org.agenda-auto-refresh` (default `true`)
+  turns it off.
+
+### Fixed
+- **A sync that lands many notes at once no longer takes org down.** The
+  roam watcher re-indexed everything one event reported in a single call,
+  so a `git pull` or a sync tool bringing in dozens of notes could run past
+  the plugin's time limit. Org was then disabled for the rest of the
+  session. The watcher's files are now queued and indexed in short steps,
+  like a cold scan's. Updates stay incremental: only the reported files are
+  read, and unchanged ones are not re-parsed.
+
 ## 0.6.2 — 2026-12-04
 
 Builds against `lattice:plugin-host@0.8.x` (lattice-wit 0.8.0).

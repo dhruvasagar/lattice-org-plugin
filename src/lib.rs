@@ -227,6 +227,7 @@ mod agenda_log;
 mod agenda_marks;
 mod agenda_match;
 mod agenda_sections;
+mod agenda_watch;
 mod archive;
 // OB.4: running source blocks — the whole of `org-babel-mode`.
 mod babel;
@@ -652,6 +653,10 @@ const ON_ROAM_OPTION_CHANGED: u32 = 3;
 /// the chord. Two writers is exactly the disagreement the mode-as-switch shape
 /// exists to prevent.
 const ON_AGENDA_LOG_MODE: u32 = 4;
+/// `document-saved` and `document-closed`, for the open agenda's refresh: a
+/// save tells it which watcher reports are lattice's own, a close that the
+/// agenda it was following is gone. See `agenda_watch`.
+const ON_AGENDA_DOCUMENT_EVENT: u32 = 5;
 
 /// The mode `l` toggles, named once. Spelled in four places — the declaration,
 /// the toggle effect, the lifecycle filter and the tests — and three of them
@@ -700,6 +705,11 @@ const EV_ROAM_SYNC: &str = "org/roam-sync";
 /// scan's generation, so a chain left over from a previous root stops instead
 /// of interleaving with the current one.
 const EV_ROAM_SCAN_STEP: &str = "org/roam-scan-step";
+/// One time-bounded step of re-indexing the paths the watcher reported. The
+/// cold scan's batching, applied to a sync that lands many notes at once.
+/// No payload is needed: the queue is the state, and a chain is in flight
+/// exactly while it is non-empty (`roam_scan::enqueue`).
+const EV_ROAM_REINDEX_STEP: &str = "org/roam-reindex-step";
 
 /// OR.17 — one question of a sequential capture/roam-create flow, answered.
 ///
@@ -1053,6 +1063,32 @@ const DEFAULT_HIGHEST_PRIORITY: &str = "C";
 /// would mean every terminal user paying reserved rows for boxes of alt text
 /// they did not ask for.
 const DEFAULT_INLINE_IMAGES: &str = "false";
+
+/// Whether an open agenda re-scans itself when its files change on disk.
+const DEFAULT_AGENDA_AUTO_REFRESH: &str = "true";
+
+/// A watcher batch arrived: re-scan the open agenda if any path in it is one of
+/// its files and was not lattice's own save. The view's current arguments ride
+/// along, so the refresh asks the question the view is already open on, the
+/// same as `gr`.
+fn refresh_agenda_for(paths: &[String]) {
+    let Some(buffer) = agenda_watch::open_buffer() else {
+        return;
+    };
+    let enabled = get_option("agenda-auto-refresh")
+        .unwrap_or_else(|| DEFAULT_AGENDA_AUTO_REFRESH.to_string())
+        .eq_ignore_ascii_case("true");
+    if !enabled {
+        return;
+    }
+    let roots = agenda_roots(agenda_files_user(), agenda_files_contributed());
+    if agenda_watch::should_refresh(paths, &roots) {
+        lattice::plugin_host::multibuffer_view_registry::refresh_view(
+            "agenda",
+            &view_of(buffer).to_args(),
+        );
+    }
+}
 
 /// Whether inline images are enabled, read fresh so `:set` lands on the next
 /// producer trigger.
@@ -2168,6 +2204,15 @@ impl Guest for Component {
         // narrow terminal, and someone who wants org's picture exactly should
         // be able to have it.
         let _ = register_option(
+            "agenda-auto-refresh",
+            OptionType::Boolean,
+            DEFAULT_AGENDA_AUTO_REFRESH,
+            "Re-scan an open agenda when one of its files changes outside \
+             lattice: a `git pull`, a sync tool, another editor. The same \
+             re-scan as `gr`; it keeps the view's span and filters and \
+             leaves unsaved buffers alone.",
+        );
+        let _ = register_option(
             "habit-stats",
             OptionType::Boolean,
             "true",
@@ -2347,6 +2392,17 @@ impl Guest for Component {
             },
             ON_AGENDA_LOG_MODE,
         );
+        // The open agenda's refresh (`agenda_watch`). Unconditional and cheap:
+        // with no agenda open both events are a lookup and a drop.
+        events::subscribe(
+            &EventFilter {
+                kinds: Some(vec![EventKind::DocumentSaved, EventKind::DocumentClosed]),
+                path_globs: None,
+                major_modes: None,
+                minor_modes: None,
+            },
+            ON_AGENDA_DOCUMENT_EVENT,
+        );
         // Boot does a full walk, because lattice was not running while the
         // corpus changed and a watcher cannot report what it did not see.
         // Unchanged files cost a read and a hash; only moved ones parse. A
@@ -2375,9 +2431,24 @@ impl Guest for Component {
         // OR.4: a batch of changed paths. Re-indexing happens HERE, on the
         // event actor's own task, so it reaches the store with no keystroke
         // involved — which is the property the whole watcher exists for.
+        //
+        // Queued, then drained by `EV_ROAM_REINDEX_STEP` in time-bounded
+        // steps. A sync landing dozens of notes in one event used to be
+        // indexed in this one call and trap on the epoch deadline.
         if handler == ON_ROAM_FILES_CHANGED {
             if let Event::FilesChanged(paths) = ev {
-                roam_scan::reindex(&paths);
+                if roam_scan::enqueue(&paths) {
+                    host_services::emit_event(EV_ROAM_REINDEX_STEP, &[]);
+                }
+                refresh_agenda_for(&paths);
+            }
+            return;
+        }
+        if handler == ON_AGENDA_DOCUMENT_EVENT {
+            match ev {
+                Event::DocumentSaved(saved) => agenda_watch::saved(saved.path),
+                Event::DocumentClosed(buffer) => agenda_watch::closed(buffer as u32),
+                _ => {}
             }
             return;
         }
@@ -2391,6 +2462,18 @@ impl Guest for Component {
         // under the roam directory.
         if handler == ON_ROAM_OPTION_CHANGED {
             if let Event::OptionChanged(c) = ev {
+                // The agenda's roots moved while one is open: watch the new
+                // ones. The old watches stay until reload, which costs a few
+                // filtered-out events and nothing else.
+                if c.name == "org.agenda-files" {
+                    if agenda_watch::open_buffer().is_some() {
+                        agenda_watch::arm(&agenda_roots(
+                            agenda_files_user(),
+                            agenda_files_contributed(),
+                        ));
+                    }
+                    return;
+                }
                 if c.name != "org.roam-directory" {
                     return;
                 }
@@ -2420,6 +2503,19 @@ impl Guest for Component {
             // the event filter has no mode field — every minor's lifecycle is
             // delivered and this arm decides. Same shape as
             // `ON_ROAM_OPTION_CHANGED` two arms up.
+            // The open agenda follows its files: its view mode coming on is
+            // how org learns an agenda is open, and in which buffer.
+            if mode == "org-agenda-mode" {
+                if on {
+                    agenda_watch::opened(
+                        m_buffer,
+                        &agenda_roots(agenda_files_user(), agenda_files_contributed()),
+                    );
+                } else {
+                    agenda_watch::closed(m_buffer);
+                }
+                return;
+            }
             if mode != AGENDA_LOG_MODE_ID {
                 return;
             }
@@ -2505,6 +2601,11 @@ impl Guest for Component {
                     .unwrap_or(0);
                 if roam_scan::step(generation) {
                     host_services::emit_event(EV_ROAM_SCAN_STEP, generation.to_string().as_bytes());
+                }
+            }
+            EV_ROAM_REINDEX_STEP => {
+                if roam_scan::drain_step() {
+                    host_services::emit_event(EV_ROAM_REINDEX_STEP, &[]);
                 }
             }
             EV_CLOCK_STOPPED => {

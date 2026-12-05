@@ -45,6 +45,14 @@ you named.
 The boot walk exists for the same reason in reverse: lattice was not running
 while the corpus changed, so the watcher cannot report what it never observed.
 
+The watcher's updates are **incremental**: only the files it reported are
+re-read, and a file whose content has not changed is skipped without being
+parsed. A sync that lands many notes at once — a `git pull`, or a sync tool
+bringing in another machine's edits — arrives as one batch. That batch is
+indexed in short steps, the same way a large scan is, so even a big pull
+never stalls the editor. The picker sees the new notes once the batch is
+done.
+
 ### Watching it work
 
 A scan of any size shows its progress in the modeline, on the right:

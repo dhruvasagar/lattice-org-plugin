@@ -449,33 +449,143 @@ fn report_unsaved(root: &str, error: &str) {
     );
 }
 
-/// Re-index exactly the paths a watcher reported.
+/// The watcher's paths, waiting to be re-indexed.
 ///
-/// The watcher's common case, and the reason the batch shape matters: a `git
-/// pull` arrives as one event carrying many paths, so this rebuilds the blob
-/// once for the whole batch rather than once per file.
-pub fn reindex(paths: &[String]) -> usize {
+/// ## Why this is a queue and not a loop
+///
+/// It was a loop over the event's paths, in one guest call, and that is the
+/// cold scan's trap again under a different trigger. A save from inside the
+/// editor reports one path and is fine. A **sync** does not: a `git pull`, a
+/// sync daemon (dropgitbox, Syncthing, Dropbox) or a second machine's
+/// afternoon of edits lands as one coalesced event carrying every path it
+/// touched. At ~38 ms a file, a few dozen of them blow the seam's ~1 s epoch
+/// deadline, the guest traps, and the host quarantines org for the rest of the
+/// session. That looks like an index that stopped updating, and then like
+/// every other org feature breaking too.
+///
+/// So the watcher only QUEUES. [`drain_step`] indexes until
+/// [`scan::BUDGET_MS`] is spent, the same budget the cold scan uses, and
+/// rings its own doorbell until the queue is empty.
+///
+/// ## The invariant
+///
+/// **A drain chain is in flight if and only if the queue is non-empty.**
+/// [`enqueue`] asks for a chain only when it fills an empty queue, and
+/// [`drain_step`] ends its chain only when the queue is empty. A burst that
+/// arrives mid-drain joins the running chain rather than starting a second
+/// one. A second chain would not corrupt anything, because indexing is
+/// idempotent, but it would double the work.
+///
+/// Paths are deduplicated. An editor's save, its backup rename and the sync
+/// daemon's commit can report one file three times, and a file read three
+/// times is still one file to index.
+mod pending {
+    pub struct Pending {
+        pub paths: std::collections::VecDeque<String>,
+        pub queued: std::collections::HashSet<String>,
+        /// Whether any file this drain indexed actually changed, which is
+        /// what decides if the `nodes` blob needs rebuilding at the end.
+        pub changed: bool,
+    }
+
+    thread_local! {
+        pub static PENDING: std::cell::RefCell<Pending> = std::cell::RefCell::new(Pending {
+            paths: std::collections::VecDeque::new(),
+            queued: std::collections::HashSet::new(),
+            changed: false,
+        });
+    }
+}
+
+/// Queue the paths a watcher reported. Returns `true` when the caller must
+/// ring the first [`drain_step`], which is when this filled an empty queue.
+///
+/// Filtering happens here rather than in the step, so a burst that is all
+/// `.git` objects or `.md` files never starts a chain at all.
+pub fn enqueue(paths: &[String]) -> bool {
+    let Some(root) = roam_directory() else {
+        return false;
+    };
+    let drafts = crate::capture_drafts_dir();
+    pending::PENDING.with(|cell| {
+        let mut p = cell.borrow_mut();
+        let was_empty = p.paths.is_empty();
+        // Under the roam root, because roam's is not the only watch. The
+        // agenda watches its own files too, every watch's batch reaches every
+        // `files-changed` subscriber, and an agenda directory that CONTAINS the
+        // roam directory would otherwise index `inbox.org` as a note.
+        for path in paths
+            .iter()
+            .filter(|p| is_under(p, &root) && indexable(p, drafts.as_deref()))
+        {
+            if p.queued.insert(path.clone()) {
+                p.paths.push_back(path.clone());
+            }
+        }
+        was_empty && !p.paths.is_empty()
+    })
+}
+
+/// Re-index queued watcher paths for one time budget. Returns `true` while
+/// more remain, and the caller then rings the doorbell again.
+///
+/// The blob is rebuilt once, when the queue empties, so a sync of fifty notes
+/// writes it once rather than fifty times. It is silent when it works, since a
+/// line per save would bury `*messages*`, and speaks only when the picker is
+/// left out of date.
+pub fn drain_step() -> bool {
     if roam_directory().is_none() {
-        return 0;
+        // Unconfigured mid-drain. Drop the queue so the invariant holds and
+        // the chain ends.
+        pending::PENDING.with(|cell| {
+            let mut p = cell.borrow_mut();
+            p.paths.clear();
+            p.queued.clear();
+            p.changed = false;
+        });
+        return false;
     }
     let keywords = todo_keywords();
-    let drafts = crate::capture_drafts_dir();
-    let mut changed = 0usize;
-    for path in paths.iter().filter(|p| indexable(p, drafts.as_deref())) {
-        if index_one(path, &keywords) {
-            changed += 1;
+    let started = std::time::SystemTime::now();
+    let mut done_now = 0usize;
+    loop {
+        // Pop and release the borrow BEFORE indexing. `index_one` calls the
+        // host, and nothing it does may need this cell. Holding a borrow across
+        // a host call is how a re-entrant event would panic.
+        let next = pending::PENDING.with(|cell| {
+            let mut p = cell.borrow_mut();
+            let path = p.paths.pop_front()?;
+            p.queued.remove(&path);
+            Some(path)
+        });
+        let Some(path) = next else { break };
+        if index_one(&path, &keywords) {
+            pending::PENDING.with(|cell| cell.borrow_mut().changed = true);
+        }
+        done_now += 1;
+        if done_now >= scan::MIN_PER_CALL {
+            let spent = started
+                .elapsed()
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(u64::MAX);
+            if spent >= scan::BUDGET_MS {
+                break;
+            }
         }
     }
-    if changed > 0 {
-        // The watcher's re-index is silent when it works — it would otherwise
-        // write a line per save — and says so only when the picker is now
-        // out of date.
+    let (more, changed) = pending::PENDING.with(|cell| {
+        let mut p = cell.borrow_mut();
+        let more = !p.paths.is_empty();
+        let changed = !more && std::mem::take(&mut p.changed);
+        (more, changed)
+    });
+    if changed {
         if let Err(error) = roam_index::rebuild_nodes_blob() {
             let root = roam_directory().unwrap_or_default();
             report_unsaved(&root, &error);
         }
     }
-    changed
+    more
 }
 
 /// CD.8: whether roam indexes `path` — an org file that is not a capture
@@ -488,6 +598,14 @@ pub fn reindex(paths: &[String]) -> usize {
 /// recursive (`host-services.walk`), unlike the agenda's, so it needs this.
 pub fn indexable(path: &str, drafts: Option<&str>) -> bool {
     is_org(path) && !drafts.is_some_and(|dir| crate::capture_drafts::is_under(path, dir))
+}
+
+/// Whether `path` lies inside `root`, at any depth. By component, so
+/// `/roam-old/x.org` is not under `/roam`.
+pub fn is_under(path: &str, root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether a path is a file roam indexes.
@@ -518,6 +636,21 @@ mod tests {
             "no drafts dir, nothing skipped"
         );
         assert!(!indexable("/roam/README.md", drafts));
+    }
+
+    #[test]
+    fn under_means_inside_the_root_by_component() {
+        assert!(is_under("/org/roam/note.org", "/org/roam"));
+        assert!(is_under("/org/roam/daily/2026-12-05.org", "/org/roam/"));
+        assert!(
+            !is_under("/org/inbox.org", "/org/roam"),
+            "the agenda's files are not roam's"
+        );
+        assert!(!is_under("/org/roam-old/note.org", "/org/roam"));
+        assert!(
+            !is_under("/org/roam", "/org/roam"),
+            "the root is not a file in it"
+        );
     }
 
     #[test]

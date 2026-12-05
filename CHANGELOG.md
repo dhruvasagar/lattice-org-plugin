@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.3 — 2026-12-05
+
+Builds against `lattice:plugin-host@0.8.x` (lattice-wit 0.8.0).
 
 ### Added
 - **An open agenda follows its files.** When a file in `org.agenda-files`

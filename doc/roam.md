@@ -494,6 +494,7 @@ cursor where `%?` was.
 | `C-c C-c` | file it: the note is written into its target and saved. Started inside another capture, you return there; started anywhere else, the new note is shown |
 | `C-c C-k` | throw it away. **Nothing is created, not even the id** |
 | `:w` | keep the draft to finish later |
+| `:q!` | throw it away, as `C-c C-k` does |
 | `<leader>oC` | reopen a kept draft |
 
 A roam draft is an ordinary capture draft, so everything in

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Builds against `lattice:plugin-host@0.9.x` (lattice-wit 0.9.0).
+
+### Changed
+- **A capture is one of lattice's forms.** `C-c C-c` files it and `C-c C-k`
+  throws it away, in Normal and Insert mode as before, and `:w` still saves
+  the draft. What is new: `:q!` throws the capture away as `C-c C-k` does;
+  `:q` on a capture with unsaved text refuses and says how to save, file or
+  discard it; and when filing fails, for instance because the target file
+  cannot be written, the capture stays open with your text instead of
+  closing. Org and org-roam captures behave the same.
+
+### Build
+- **Needs lattice 0.10.12 or later.** Org builds against plugin API 0.9.0,
+  from crates.io; an older editor refuses the plugin and says the version it
+  needs.
+
 ## 0.6.3 — 2026-12-05
 
 Builds against `lattice:plugin-host@0.8.x` (lattice-wit 0.8.0).

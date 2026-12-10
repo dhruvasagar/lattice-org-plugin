@@ -3031,14 +3031,14 @@ async fn settle_roam_draft(editor: &mut Editor) -> Option<String> {
     None
 }
 
-/// `C-c C-c` in the roam draft: file it.
+/// `C-c C-c` in the roam draft: file it, through the form's submit.
 async fn finalize_roam_capture(editor: &mut Editor) {
-    dispatch_capture_action(editor, "org-capture-finalize").await;
+    dispatch_capture_action(editor, "action:form-submit").await;
 }
 
 /// The messages filing a draft echoed, the draft filed.
 async fn finalize_roam_capture_echoes(editor: &mut Editor) -> Vec<String> {
-    dispatch_capture_action(editor, "org-capture-finalize")
+    dispatch_capture_action(editor, "action:form-submit")
         .await
         .into_iter()
         .filter_map(|e| match e {
@@ -3048,9 +3048,9 @@ async fn finalize_roam_capture_echoes(editor: &mut Editor) -> Vec<String> {
         .collect()
 }
 
-/// `C-c C-k` in the roam draft: throw it away.
+/// `C-c C-k` in the roam draft: throw it away, through the form's discard.
 async fn abort_roam_capture(editor: &mut Editor) {
-    dispatch_capture_action(editor, "org-capture-abort").await;
+    dispatch_capture_action(editor, "action:form-discard").await;
 }
 
 /// The shared minor's chords are ONE pair for both capture and roam — which is

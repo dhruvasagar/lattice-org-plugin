@@ -32,7 +32,7 @@ of four routes:
 
 ### In `lattice.toml` — no Rust toolchain, no `init.rs`
 
-Needs **lattice 0.10.6 or later**. Add a `[plugins.org]` table to
+Needs **lattice 0.10.12 or later**. Add a `[plugins.org]` table to
 `~/.config/lattice/lattice.toml`:
 
 ```toml

@@ -322,7 +322,16 @@ Then a **capture buffer** opens with the template expanded and the cursor where
 | `C-c C-c` | file it where the template says, then return to where you were |
 | `C-c C-k` | throw it away. **Nothing is filed** |
 | `:w` | save it as a draft, to finish later |
+| `:wq` | save it as a draft and close it |
+| `:q!` | throw it away, as `C-c C-k` does |
 | `<leader>oC` | `:org-capture-drafts`: pick a draft and carry on with it |
+
+`C-c C-c` and `C-c C-k` work in Insert mode too. `:q` on a capture with text you
+have neither saved nor filed refuses, and says
+`form has unsaved changes (:w saves, C-c C-c submits, :q! or C-c C-k discards)`.
+A capture is one of lattice's [forms](help:form-mode): if filing fails, say
+because the target file cannot be written, the capture stays open with your
+text.
 
 It is a real org buffer: syntax highlighting, motions, folding and TODO
 cycling all work while you write. Only the chords above are capture-specific,

@@ -314,15 +314,15 @@ use lattice::plugin_host::help::register_topic;
 use lattice::plugin_host::host_services;
 use lattice::plugin_host::language::{register_language, ConcealRule, LanguageSpec};
 use lattice::plugin_host::modes::{
-    register_mode, ActivationPolicy, BindingMode, ModeCapabilities, ModeDeclaration,
-    ModeKeymapBinding, ModeKind, ModeOptionOverride, OverridePriority,
+    register_mode, ActivationPolicy, BindingMode, FormKind, FormSpec, ModeCapabilities,
+    ModeDeclaration, ModeKeymapBinding, ModeKind, ModeOptionOverride, OverridePriority,
 };
 use lattice::plugin_host::types::{
     ActionContext, ActionSpec, AppEffect, ArgDefault, ArgKind, ArgSpec, Args, DecorationContext,
     EchoLevel, EchoPayload, Edit, EditKind, Effect, EventFilter, EventKind, ExCommandContext,
-    ExCommandSpec, FileAnchor, LatencyClass, MediaBlock, MediaFit, MotionContext, MotionResult,
-    MotionSpec, OpenProviderViewPayload, OperatorContext, Position, Range, SurfaceForm,
-    TextObjectContext, TextObjectSpec, UiZone, WriteToFilePayload,
+    ExCommandSpec, FileAnchor, FormOutcome, LatencyClass, MediaBlock, MediaFit, MotionContext,
+    MotionResult, MotionSpec, OpenProviderViewPayload, OperatorContext, Position, Range,
+    SurfaceForm, TextObjectContext, TextObjectSpec, UiZone, WriteToFilePayload,
 };
 use lattice::plugin_host::ui;
 
@@ -723,9 +723,10 @@ const EV_ROAM_REINDEX_STEP: &str = "org/roam-reindex-step";
 /// prompt hop hands every submit the same shape, `[text]`.
 const CAPTURE_QUESTION_SUBMIT: u32 = 89;
 
-/// OC.7b — `C-c C-c` in the capture buffer: file what is written there.
+/// The capture form's submit (`C-c C-c`): file what is written there.
 const CAPTURE_FINALIZE: u32 = 58;
-/// OC.7b — `C-c C-k`: throw the capture away, writing nothing.
+/// The capture form's discard cleanup (`C-c C-k`): throw the capture away,
+/// writing nothing.
 ///
 /// Nothing is filed. Since CD.4 a capture is a draft FILE, so a draft that was
 /// saved is deleted here; one never saved has nothing on disk to delete.
@@ -2828,9 +2829,10 @@ impl Guest for Component {
                 // OE.3 — emacs' `C-c C-c`, on the MAJOR and deliberately not
                 // on a minor.
                 //
-                // `org-capture-mode` binds the same chord to finalize, and a
-                // MINOR's layer beats its major's — which is what guarantees
-                // a capture buffer files instead of dispatching. Bound on
+                // A capture buffer is a form, and lattice's `form-mode`, a
+                // minor, binds the same chord to file it. A MINOR's layer
+                // beats its major's — which is what guarantees a capture
+                // buffer files instead of dispatching. Bound on
                 // `org-todo-mode` (a minor) first, this competed with capture
                 // minor-to-minor, the order is not either mode's to control,
                 // and capture lost: `C-c C-c` opened a TAGS prompt on the
@@ -3209,59 +3211,48 @@ impl Guest for Component {
             options: vec![],
         });
 
-        // OC.7b — `org-capture-mode`, the capture buffer's minor.
+        // `org-capture-mode`, the capture buffer's minor.
         //
         // A MINOR on an `org-mode` major, not a major of its own. A capture
         // buffer IS an org buffer — the user wants org's grammar, motions,
         // folding and TODO cycling while writing the entry — so only the
-        // finalize/abort pair is capture-specific.
+        // filing is capture-specific.
         //
-        // Which is also why the chords cannot go on `org-mode`: `C-c C-c`
-        // there would file-and-close every org file the user touched.
-        // Scoping them to a minor that is activated on exactly one buffer is
-        // what makes `<C-c>` safe to bind at all — it is vim's interrupt, and
-        // a global binding would shadow it.
+        // The buffer is a FORM: `C-c C-c` files it and `C-c C-k` throws it
+        // away, in Normal and in Insert, through lattice's `form-mode`, which
+        // the declaration pulls in. Org binds neither chord and closes
+        // nothing itself: finalize reports how the filing went, and
+        // `form-mode` closes the buffer by id once the batch has landed. A
+        // capture is a draft FILE, so `:w` keeps saving it to come back to;
+        // only `C-c C-c` files it.
+        //
+        // The chords cannot go on `org-mode`: `C-c C-c` there would file and
+        // close every org file the user touched. They ride this minor, which
+        // is activated on exactly one buffer.
         //
         // MANUAL activation: the buffer names the minor when it opens
-        // (`open-synthetic-buffer.activate-minor`), which is the only place
-        // that knows a capture is what this buffer is for. No
-        // `ActivationPolicy` can express "the buffer the capture flow just
-        // created" — the same reason `org-agenda-mode` is Manual.
+        // (`open-buffer-at.activate-minor`), which is the only place that
+        // knows a capture is what this buffer is for. No `ActivationPolicy`
+        // can express "the buffer the capture flow just created" — the same
+        // reason `org-agenda-mode` is Manual.
         //
-        // Reused verbatim by org-roam capture (OR.11): same buffer, same
-        // chords, same handlers; only the order of what is asked before the
-        // buffer opens differs.
+        // Reused verbatim by org-roam capture: same buffer, same form, same
+        // bodies; only the order of what is asked before the buffer opens
+        // differs.
         let _ = register_mode(&ModeDeclaration {
             id: "org-capture-mode".to_string(),
             kind: ModeKind::Minor,
             activation_policy: ActivationPolicy::Manual,
             capabilities: ModeCapabilities::empty(),
-            keymap: vec![
-                bind("<C-c><C-c>", "org-capture-finalize"),
-                bind("<C-c><C-k>", "org-capture-abort"),
-                // OC.10 — the same two chords in INSERT.
-                //
-                // A capture buffer is one you arrive in already typing: the
-                // template puts the caret at `%?` and the whole interaction is
-                // "write the entry, file it". Requiring `<Esc>` first means
-                // the commit chord is the one key in the flow that needs you
-                // to leave the mode you are in to reach it, which is exactly
-                // the friction emacs does not have — `org-capture-mode-map`
-                // is a minor-mode map and minor-mode maps are live while you
-                // type.
-                //
-                // Safe to bind here for the reason the Normal pair is safe:
-                // this minor activates on ONE buffer, and `<C-c>` is a PREFIX
-                // rather than a terminal in Insert (`keymap_insert` binds
-                // a/e/b/f/w/u/k/t/d/n/p/y/r/o/s and no `c`), so nothing that
-                // already worked is shadowed. A depth-1 `<C-c>` binding would
-                // have made both of these unreachable — see the `<C-g>`
-                // cancel-chord note in `keymap_cancel.rs`.
-                ibind("<C-c><C-c>", "org-capture-finalize"),
-                ibind("<C-c><C-k>", "org-capture-abort"),
-            ],
+            keymap: vec![],
             target_language: None,
-            form: None,
+            form: Some(FormSpec {
+                kind: FormKind::Compose,
+                submit: "org-capture-finalize".to_string(),
+                // More than a close: it forgets the capture and deletes its
+                // draft file.
+                discard: Some("org-capture-abort".to_string()),
+            }),
             refresh_action: None,
             fold_toggle_action: None,
             // The capture buffer opens EXPANDED, overriding the `foldlevel=0`
@@ -7570,13 +7561,18 @@ fn write_at(path: String, anchor: FileAnchor, text: String) -> Effect {
 /// may have rewritten any of it, so the only honest source is what is on
 /// screen when they finalize.
 ///
-/// CD.4: the action makes **no** host call that changes anything. It returns,
-/// in order: the write, then closing the draft, returning to the caller, and
-/// the cleanup command. The host stops a batch at a write that does not land
-/// (lattice CD.3c), so a failed filing leaves the draft on screen with its file
-/// and its store entry intact — emacs's finalize, where a failed `save-buffer`
-/// unwinds the rest. Cleanup is a separate command for the same reason: a host
-/// call made here would run before the write was even attempted.
+/// The action makes **no** host call that changes anything. It returns, in
+/// order: the write, returning to the caller, the cleanup command, and last
+/// the form's `done`, after which lattice's `form-mode` closes the draft by
+/// id. The host stops a batch at a write that does not land, and an outcome
+/// in a stopped batch never landed, so a failed filing leaves the draft on
+/// screen with its file and its store entry intact — emacs's finalize, where
+/// a failed `save-buffer` unwinds the rest. Cleanup is a separate command for
+/// the same reason: a host call made here would run before the write was even
+/// attempted.
+///
+/// Anything that ends without filing reports no outcome, which `form-mode`
+/// reads as "keep the form and its text".
 fn capture_finalize(buffer: u32, doc: &Document) -> Vec<Effect> {
     let Some((id, state)) = capture_state_of(doc) else {
         return vec![Effect::Echo(EchoPayload {
@@ -7604,9 +7600,6 @@ fn capture_finalize(buffer: u32, doc: &Document) -> Vec<Effect> {
         None => (Vec::new(), None),
     };
     effects.extend(write_back);
-    // Close BEFORE focusing: `buffer-delete` closes the active buffer, which
-    // after the focus would be the caller.
-    effects.push(Effect::BufferDelete(true));
     if let Some(caller) = &state.caller {
         effects.push(Effect::FocusBuffer(caller.buffer));
     }
@@ -7633,6 +7626,7 @@ fn capture_finalize(buffer: u32, doc: &Document) -> Vec<Effect> {
     // Last, so nothing the close or the cleanup says hides it.
     effects.extend(closed);
     effects.extend(orphaned_links_warning(buffer, &id));
+    effects.push(Effect::Form(FormOutcome::Done));
     effects
 }
 
@@ -8087,10 +8081,11 @@ fn roam_create_and_insert(ctx: &ExCommandContext, doc: &Document) -> Vec<Effect>
     vec![roam_chooser(&title, Some(&id))]
 }
 
-/// OC.7b — `C-c C-k`: throw the capture away.
+/// `C-c C-k`: throw the capture away. The form's discard cleanup, run by
+/// `form-mode` before it closes the draft.
 ///
 /// Nothing is filed and nothing is written back. A buffer that is not a live
-/// capture declines, so the chord falls through to whatever else binds it.
+/// capture has nothing to forget, and closes all the same.
 fn capture_abort(buffer: u32, doc: &Document) -> Vec<Effect> {
     match capture_state_of(doc) {
         Some((id, state)) => capture_discard(buffer, &id, &state, "org: capture aborted"),
@@ -8098,13 +8093,12 @@ fn capture_abort(buffer: u32, doc: &Document) -> Vec<Effect> {
     }
 }
 
-/// Forget a capture and close it, returning to its caller.
+/// Forget a capture and return to its caller; `form-mode` closes the draft.
 ///
 /// The host calls run directly here — unlike commit, discard has no write for
 /// them to wait for.
 fn capture_discard(buffer: u32, id: &str, state: &CaptureState, message: &str) -> Vec<Effect> {
     let mut effects = capture_forget(id, state);
-    effects.push(Effect::BufferDelete(true));
     if let Some(caller) = &state.caller {
         effects.push(Effect::FocusBuffer(caller.buffer));
     }
@@ -8114,6 +8108,7 @@ fn capture_discard(buffer: u32, id: &str, state: &CaptureState, message: &str) -
     }));
     // After the info line, so the warning is what stays on screen.
     effects.extend(orphaned_links_warning(buffer, id));
+    effects.push(Effect::Form(FormOutcome::Done));
     effects
 }
 

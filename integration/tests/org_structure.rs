@@ -5278,29 +5278,34 @@ async fn firing_a_capture_opens_a_buffer_holding_the_expanded_template() {
         "C-c C-k aborts it"
     );
 
-    // ...and they landed on the MINOR's layer, which is what scopes them to
-    // capture buffers.
+    // ...and they come from lattice's `form-mode`, which the capture minor's
+    // form declaration pulls in, not from a copy of the pair on org's own
+    // layers.
     //
     // Asserted as the layer rather than as "unbound in a plain org buffer",
     // because `resolve_trace` is a keymap query that does NOT apply the mode
     // filter — it answers from every layer regardless of the `modes` it is
-    // handed, and K.1.c's per-keystroke filter is what actually scopes a
-    // chord to mode-active buffers. A test asserting absence here would be
-    // asserting against the wrong layer and would pass or fail for reasons
-    // unrelated to the binding.
+    // handed, and the per-keystroke filter is what actually scopes a chord to
+    // mode-active buffers.
     //
-    // The layer IS the guarantee: `MinorMode(org-capture-mode)` is what the
-    // per-keystroke filter keys on, and it is the standing rule's requirement
-    // (feature keymaps at `MinorMode`, never `Builtin`, which fires in every
-    // buffer). `C-c C-c` on org's MAJOR would file every org file you touched.
+    // `form-mode` is a MINOR active only on forms, so `C-c C-c` files a
+    // capture and never an ordinary org file.
+    assert!(
+        active.has_minor(ModeId::new("form-mode")),
+        "a capture is a form: {:?}",
+        active.minors()
+    );
     for chord in ["<C-c><C-c>", "<C-c><C-k>"] {
         let hit = resolves(chord, &modes).unwrap_or_default();
         assert!(
-            hit.contains("MinorMode(ModeId(\"org-capture-mode\"))"),
-            "{chord} must be bound on the capture MINOR's layer, not on org's \
-             major or on Builtin. OE.4's `table-mode` binding may also appear \
-             here — it declines outside a table, so capture still files — but \
-             capture's own must be present: {hit}"
+            hit.contains("MinorMode(ModeId(\"form-mode\"))"),
+            "{chord} must come from form-mode's layer. `table-mode` and babel \
+             may also appear here — both decline outside their blocks, so the \
+             capture still files — but form-mode's must be present: {hit}"
+        );
+        assert!(
+            !hit.contains("MinorMode(ModeId(\"org-capture-mode\"))"),
+            "{chord} is form-mode's; org-capture-mode binds no copy of it: {hit}"
         );
     }
 }

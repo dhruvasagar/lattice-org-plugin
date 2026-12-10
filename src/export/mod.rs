@@ -471,6 +471,9 @@ pub(crate) fn register() {
             command: "org-export-dispatch".to_string(),
         }],
         target_language: None,
+        form: None,
+        refresh_action: None,
+        fold_toggle_action: None,
         options: vec![],
     });
     // One per backend, on the buffer an export writes into, so its
@@ -484,6 +487,9 @@ pub(crate) fn register() {
             capabilities: ModeCapabilities::empty(),
             keymap: vec![],
             target_language: None,
+            form: None,
+            refresh_action: None,
+            fold_toggle_action: None,
             options: vec![],
         });
     }

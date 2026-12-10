@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Builds against `lattice:plugin-host@0.9.x` (lattice-wit 0.9.0).
+
+### Build
+- **Needs lattice 0.10.12 or later.** Org builds against plugin API 0.9.0,
+  from crates.io; an older editor refuses the plugin and says the version it
+  needs.
+
 ## 0.6.3 — 2026-12-05
 
 Builds against `lattice:plugin-host@0.8.x` (lattice-wit 0.8.0).

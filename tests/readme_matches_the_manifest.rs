@@ -31,12 +31,15 @@ fn read(name: &str) -> String {
 }
 
 /// The manifest's TOML: the raw string `src/lib.rs` hands to
-/// `lattice_plugin_sdk::manifest!`.
+/// `lattice_plugin_sdk::manifest!`, after the `version` line it is joined to.
 fn manifest_text() -> String {
     let lib = read("src/lib.rs");
     let (_, rest) = lib
-        .split_once("lattice_plugin_sdk::manifest!(\n    r#\"")
+        .split_once("lattice_plugin_sdk::manifest!(")
         .expect("src/lib.rs embeds its manifest with `lattice_plugin_sdk::manifest!`");
+    let (_, rest) = rest
+        .split_once("r#\"")
+        .expect("the manifest is a raw string literal");
     rest.split_once("\"#")
         .expect("the manifest literal closes")
         .0

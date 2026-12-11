@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`:plugins` shows which org release is installed.** The manifest now
+  carries `version`, filled from `Cargo.toml`, and lattice's `:plugins`
+  shows it in its VERSION column. An editor that does not read the key
+  ignores it, so the minimum lattice is unchanged.
+
 ## 0.7.0 — 2026-12-10
 
 Builds against `lattice:plugin-host@0.9.x` (lattice-wit 0.9.0).

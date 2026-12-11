@@ -65,7 +65,12 @@
 // Embedded with the SDK's `manifest!` (lattice-plugin-sdk 0.5.0), which writes
 // the `lattice-manifest` custom section on wasm targets only — the hand-rolled
 // `unsafe(link_section)` static it replaces was emitted on every target.
-lattice_plugin_sdk::manifest!(
+// `version` is the crate's own, so `:plugins` shows the release that is
+// installed and a bump in Cargo.toml is the only place it changes.
+lattice_plugin_sdk::manifest!(concat!(
+    "version = \"",
+    env!("CARGO_PKG_VERSION"),
+    "\"\n",
     r#"
 id = "org"
 provides = [
@@ -91,7 +96,7 @@ mode_gates = { "org-babel-mode" = "org.babel.enabled", "org-export-mode" = "org.
 exported_commands = ["org-agenda-command", "org-capture-menu"]
 min_lattice = "0.10.12"
 "#
-);
+));
 
 // A plugin that provides TWO seams needs a world that imports both, and a
 // component implements exactly one world. Bundled plugins get theirs written
@@ -15129,5 +15134,17 @@ Cue table
         assert!(matches!(anchor, FileAnchor::End));
         let warn = warned(&out).expect("a misplaced note must say so");
         assert!(warn.contains("outline path `Work/Inbox`"), "{warn}");
+    }
+}
+
+#[cfg(test)]
+mod manifest_version {
+    /// `:plugins` reads the installed release from the manifest, so the
+    /// embedded text must carry the crate's version, as its first line.
+    #[test]
+    fn the_manifest_names_the_crates_version() {
+        let text = std::str::from_utf8(&crate::LATTICE_MANIFEST).expect("the manifest is UTF-8");
+        let want = format!("version = \"{}\"\n", env!("CARGO_PKG_VERSION"));
+        assert!(text.starts_with(&want), "{text}");
     }
 }

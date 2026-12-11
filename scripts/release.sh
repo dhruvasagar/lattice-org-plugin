@@ -240,15 +240,23 @@ if ! has_section "$next" && unreleased_written; then
         echo "  would retitle '## Unreleased' as '## $next — $(date +%F)'"
         echo "  would record: Builds against $api."
     else
+        # The notes may already say what they build against (a commit that
+        # moves the API pin writes it), so a copy of the line in the retitled
+        # section is dropped, with the blank line under it, rather than
+        # recorded twice.
         rewrite CHANGELOG.md -v ver="$next" -v day="$(date +%F)" -v api="$api" '
             !done && /^## Unreleased[ \t]*$/ {
                 print "## " ver " — " day
                 print ""
                 print "Builds against " api "."
                 done = 1
+                within = 1
                 next
             }
-            { print }
+            within && /^## / { within = 0 }
+            within && $0 == "Builds against " api "." { skip_blank = 1; next }
+            skip_blank && $0 == "" { skip_blank = 0; next }
+            { skip_blank = 0; print }
         '
         echo "  '## Unreleased' retitled '## $next — $(date +%F)'"
     fi

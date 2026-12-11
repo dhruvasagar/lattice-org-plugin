@@ -4,8 +4,6 @@
 
 Builds against `lattice:plugin-host@0.9.x` (lattice-wit 0.9.0).
 
-Builds against `lattice:plugin-host@0.9.x` (lattice-wit 0.9.0).
-
 ### Changed
 - **A capture is one of lattice's forms.** `C-c C-c` files it and `C-c C-k`
   throws it away, in Normal and Insert mode as before, and `:w` still saves
@@ -508,8 +506,6 @@ assistant's tools are offered through; an older editor refuses org by name.
   rows from the day after its header ended, filed under a header of their own.
 
 ## 0.2.1 — 2026-11-07
-
-Builds against `lattice:plugin-host@0.4.x` (lattice-wit 0.4.1).
 
 Builds against `lattice:plugin-host@0.4.x` (lattice-wit 0.4.1).
 

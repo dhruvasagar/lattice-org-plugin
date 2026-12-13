@@ -68,6 +68,7 @@ pub const CREATE_AND_INSERT_COMMAND: &str = "org-roam-create-and-insert";
 /// The source's declaration.
 pub fn spec() -> PickerSourceSpec {
     PickerSourceSpec {
+        history: None,
         id: INSERT_NODE_PICKER.to_string(),
         doc: "Insert a link to an org-roam note".to_string(),
         args_schema: Vec::new(),

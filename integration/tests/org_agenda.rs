@@ -1543,7 +1543,7 @@ async fn tab_cycles_a_block_in_the_agenda() {
 
     // The jump list is what a fallen-through `<Tab>` would walk. Recording it
     // is how this test tells "cycled a fold" from "did the global thing".
-    let jumps_before = editor.position_history.len();
+    let jumps_before = editor.jump_list.lock().len();
 
     let snapshot = |ed: &Editor| -> Vec<(u32, u32, bool)> {
         ed.folds
@@ -1580,7 +1580,7 @@ async fn tab_cycles_a_block_in_the_agenda() {
          before={before:?} after={after:?}"
     );
     assert_eq!(
-        editor.position_history.len(),
+        editor.jump_list.lock().len(),
         jumps_before,
         "`<Tab>` must not fall through to the global jump-list-forward"
     );

@@ -52,6 +52,7 @@ pub const CREATE_NODE_COMMAND: &str = "org-roam-create-node";
 /// The source's declaration.
 pub fn spec() -> PickerSourceSpec {
     PickerSourceSpec {
+        history: None,
         id: FIND_NODE_PICKER.to_string(),
         doc: "Org-roam notes, by title or alias".to_string(),
         args_schema: Vec::new(),

@@ -49,6 +49,7 @@ pub const BACKLINKS_PICKER: &str = "org-roam-backlinks";
 /// The source's declaration.
 pub fn spec() -> PickerSourceSpec {
     PickerSourceSpec {
+        history: None,
         id: BACKLINKS_PICKER.to_string(),
         doc: "Notes that link to the note at point".to_string(),
         args_schema: Vec::new(),

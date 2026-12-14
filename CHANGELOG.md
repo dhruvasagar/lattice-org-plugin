@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 — 2026-12-14
+
+Builds against `lattice:plugin-host@0.10.x` (lattice-wit 0.10.0).
 
 ### Added
 - **`:plugins` shows which org release is installed.** The manifest now

@@ -229,7 +229,7 @@ async fn settle_agenda(
 /// A test that dropped it would press `l`, see nothing happen, and be unable to
 /// tell that from a missing binding.
 ///
-/// So this runs the real peel — chord -> `Action` -> `Editor::dispatch` — and
+/// So this runs the real peel — `Editor::dispatch_chord_with_outcome` — and
 /// then stands in for the renderer's ONE line. The mode name is read out of the
 /// effect rather than hardcoded, so a guest returning the wrong name still
 /// fails here.
@@ -239,8 +239,8 @@ fn press(editor: &mut Editor, keys: &str) {
     let seq = parse_chord_sequence(&expanded).expect("parses");
     let mut partial = Vec::new();
     for c in seq {
-        let action = editor.dispatch_chord(c, &mut partial);
-        let out = editor.dispatch(action);
+        // Already run: re-dispatching the returned action would run it twice.
+        let (_action, out) = editor.dispatch_chord_with_outcome(c, &mut partial);
         for effect in out.effects {
             if let Effect::ToggleMode { mode_name } = effect {
                 let _ = editor.toggle_mode_by_name(&mode_name);

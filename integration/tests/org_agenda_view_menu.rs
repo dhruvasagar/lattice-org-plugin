@@ -247,8 +247,10 @@ fn press(editor: &mut Editor, keys: &str) -> Vec<lattice_grammar::Effect> {
     let mut partial = Vec::new();
     let mut effects = Vec::new();
     for c in seq {
-        let action = editor.dispatch_chord(c, &mut partial);
-        let out = editor.dispatch(action);
+        // The chord has already RUN inside `dispatch_chord_with_outcome`;
+        // dispatching the returned action again runs it twice, and for a
+        // prefix key that is the prefix pushed twice, so `gD` never resolves.
+        let (_action, out) = editor.dispatch_chord_with_outcome(c, &mut partial);
         for effect in out.effects {
             apply(editor, &effect);
             effects.push(effect);

@@ -203,6 +203,7 @@ pub(crate) fn register() {
             bind("<C-c><C-v>t", "org-babel-tangle"),
         ],
         target_language: None,
+        implies: vec![],
         form: None,
         refresh_action: None,
         fold_toggle_action: None,

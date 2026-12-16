@@ -66,8 +66,9 @@ fn the_component_carries_its_manifest() {
     assert_eq!(manifest.id, "org");
     assert_eq!(
         manifest.min_lattice,
-        Some((0, 10, 13)),
-        "plugin API 0.10.0 needs 0.10.13 (the capture buffer's form 0.10.12; \
+        Some((0, 10, 14)),
+        "plugin API 0.11.0 needs 0.10.14 (the history a picker source lists \
+         0.10.13, the capture buffer's form 0.10.12; \
          the tags prompt's completion list \
          0.10.10, option \
          contributions 0.10.6; babel's option-bound process grants, \

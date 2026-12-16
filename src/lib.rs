@@ -51,8 +51,9 @@
 // `tree-sitter` every motion, text object and action gets a `none` tree handle
 // and org silently falls back to matching `*` at line starts (OT.4).
 //
-// `min_lattice` — plugin API 0.10.0, whose `picker-source-spec` names the
-// history a source lists, is 0.10.13; plugin API 0.9.0, whose
+// `min_lattice` — plugin API 0.11.0, the generation whose `mode-declaration`
+// carries `implies`, is 0.10.14; plugin API 0.10.0, whose `picker-source-spec`
+// names the history a source lists, is 0.10.13; plugin API 0.9.0, whose
 // `mode-declaration` carries the capture buffer's form, is 0.10.12; a prompt's completion list
 // (`open-prompt-payload.completion`, plugin API 0.8.0), which the tags prompt
 // completes from, is 0.10.10; option
@@ -95,7 +96,7 @@ capabilities = [
 editor_capabilities = ["tree-sitter"]
 mode_gates = { "org-babel-mode" = "org.babel.enabled", "org-export-mode" = "org.export.enabled" }
 exported_commands = ["org-agenda-command", "org-capture-menu"]
-min_lattice = "0.10.13"
+min_lattice = "0.10.14"
 "#
 ));
 
@@ -110,8 +111,8 @@ min_lattice = "0.10.13"
 // both exports. Nothing in lattice changes to allow it.
 //
 // Three details, each of which is a build error if missed:
-//   * `include` needs the VERSION (`@0.10.0`) — the resolver knows
-//     `lattice:plugin-host@0.10.0`, not `lattice:plugin-host`.
+//   * `include` needs the VERSION (`@0.11.0`) — the resolver knows
+//     `lattice:plugin-host@0.11.0`, not `lattice:plugin-host`.
 //   * `generate_all` — without it wit-bindgen demands a `with` mapping for
 //     every interface reached through the include.
 //   * the inline package needs its own name, distinct from lattice's.
@@ -119,17 +120,17 @@ wit_bindgen::generate!({
     inline: r#"
         package lattice:org-plugin@0.1.0;
         world org-plugin {
-            include lattice:plugin-host/language-plugin@0.10.0;
-            include lattice:plugin-host/help-plugin@0.10.0;
-            include lattice:plugin-host/modes-plugin@0.10.0;
-            include lattice:plugin-host/grammar-plugin@0.10.0;
-            include lattice:plugin-host/config-plugin@0.10.0;
-            include lattice:plugin-host/media-plugin@0.10.0;
+            include lattice:plugin-host/language-plugin@0.11.0;
+            include lattice:plugin-host/help-plugin@0.11.0;
+            include lattice:plugin-host/modes-plugin@0.11.0;
+            include lattice:plugin-host/grammar-plugin@0.11.0;
+            include lattice:plugin-host/config-plugin@0.11.0;
+            include lattice:plugin-host/media-plugin@0.11.0;
             // OM.A1: the agenda seam. Its three exports (`extensions` /
             // `begin` / `scan`) sit at WORLD level, so they land on the same
             // `Guest` trait as `register-languages` rather than behind an
             // interface — which is why they read differently below.
-            include lattice:plugin-host/scanned-excerpt-source-plugin@0.10.0;
+            include lattice:plugin-host/scanned-excerpt-source-plugin@0.11.0;
             // OM.11: refile's target list. NOT `include
             // picker-source-plugin` — that world also imports `logging`, and
             // a component's imports must ALL be satisfiable on EVERY seam's
@@ -138,14 +139,14 @@ wit_bindgen::generate!({
             // "no logging reachable from the grammar hot path" invariant is
             // structural rather than a matter of discipline. Declaring only
             // what the source actually uses keeps it that way.
-            import lattice:plugin-host/host-services@0.10.0;
+            import lattice:plugin-host/host-services@0.11.0;
             // TK.3: one theme element per TODO state. NOT `include
             // theme-plugin` — that world imports `logging` too, and this
             // component is instantiated against the grammar seam's sync
             // linker where `logging` is absent. Same scar as the three
             // seams below; the export sits at world level, so it lands on
             // the same `Guest` trait as `register-languages`.
-            import lattice:plugin-host/theme@0.10.0;
+            import lattice:plugin-host/theme@0.11.0;
             export register-theme-elements: func();
             // OA.30: the agenda's bulk marks paint into the gutter. Two
             // seams, both exported BARE for the scar the comments above
@@ -156,16 +157,16 @@ wit_bindgen::generate!({
             // deliberately absent. `signs` declares what a mark looks like,
             // once; `decorations` says which lines carry one, on every
             // refresh.
-            import lattice:plugin-host/signs@0.10.0;
+            import lattice:plugin-host/signs@0.11.0;
             export register-signs: func();
-            export lattice:plugin-host/decorations@0.10.0;
+            export lattice:plugin-host/decorations@0.11.0;
             // OR.5b: the registry a picker plugin declares its sources
             // through. NOT `include picker-source-plugin` — that world also
             // imports `logging`, and this component is instantiated against
             // the grammar seam's sync linker where `logging` is absent. Same
             // scar as the seams below.
-            import lattice:plugin-host/picker-registry@0.10.0;
-            export lattice:plugin-host/picker-source@0.10.0;
+            import lattice:plugin-host/picker-registry@0.11.0;
+            export lattice:plugin-host/picker-source@0.11.0;
             export register-picker-sources: func();
             // MV.3: the agenda is org's view, so org declares it. NOT
             // `include multibuffer-view-plugin` — that world imports
@@ -175,8 +176,8 @@ wit_bindgen::generate!({
             // deliberately absent. Same scar as the seams above: OC.2 added
             // one `logging::log` call and the WHOLE plugin stopped
             // instantiating.
-            import lattice:plugin-host/multibuffer-view-registry@0.10.0;
-            export lattice:plugin-host/multibuffer-view-source@0.10.0;
+            import lattice:plugin-host/multibuffer-view-registry@0.11.0;
+            export lattice:plugin-host/multibuffer-view-source@0.11.0;
             export register-multibuffer-views: func();
             // OR.7: org-roam nodes inside an `[[…]]` link. NOT `include
             // completion-source-plugin` — that world imports `logging` too,
@@ -184,7 +185,7 @@ wit_bindgen::generate!({
             // EVERY linker it is instantiated against, including the grammar
             // seam's sync one where `logging` is deliberately absent. Same
             // scar as `picker-source` and `transient-source` above.
-            export lattice:plugin-host/completion-source@0.10.0;
+            export lattice:plugin-host/completion-source@0.11.0;
             // OC.3: the capture menu. Exported bare for the SAME reason
             // `picker-source` is — `transient-source-plugin` imports
             // `logging` and `project`, and an import a component declares
@@ -194,7 +195,7 @@ wit_bindgen::generate!({
             // constraint: OC.2 added one `logging::log` call, the component
             // started importing `logging`, and the WHOLE plugin stopped
             // instantiating.
-            export lattice:plugin-host/transient-source@0.10.0;
+            export lattice:plugin-host/transient-source@0.11.0;
             // OC.6: the clock's async side. NOT `include events-plugin` — that
             // world also imports `logging` and `project`, and every import a
             // component declares must be satisfiable on EVERY linker it is
@@ -209,10 +210,10 @@ wit_bindgen::generate!({
             // neither a wake nor a modeline context. That is where "the clock's
             // session is off the keystroke path" (design D6) is actually
             // enforced.
-            import lattice:plugin-host/events@0.10.0;
-            import lattice:plugin-host/ui@0.10.0;
-            use lattice:plugin-host/types@0.10.0.{event};
-            use lattice:plugin-host/events@0.10.0.{wake-id};
+            import lattice:plugin-host/events@0.11.0;
+            import lattice:plugin-host/ui@0.11.0;
+            use lattice:plugin-host/types@0.11.0.{event};
+            use lattice:plugin-host/events@0.11.0.{wake-id};
             export register-events: func();
             export on-event: func(handler: u32, ev: event);
             export on-wake: func(id: wake-id);
@@ -220,7 +221,7 @@ wit_bindgen::generate!({
             // call reads through, is imported above; the host makes this
             // seam's store read-only whatever the fs grant says, so a tool
             // proposes edits rather than writing them.
-            export lattice:plugin-host/llm-tools@0.10.0;
+            export lattice:plugin-host/llm-tools@0.11.0;
         }
     "#,
     path: "wit",
@@ -2917,6 +2918,7 @@ impl Guest for Component {
                 bind("<S-Tab>", "org-global-cycle"),
             ],
             target_language: Some("org".to_string()),
+            implies: vec![],
             form: None,
             refresh_action: None,
             fold_toggle_action: None,
@@ -3042,6 +3044,7 @@ impl Guest for Component {
                 bind("<C-c>,", "org-priority-cycle"),
             ],
             target_language: None,
+            implies: vec![],
             form: None,
             refresh_action: None,
             fold_toggle_action: None,
@@ -3214,6 +3217,7 @@ impl Guest for Component {
                 bind("<C-c>c", "org-capture-menu"),
             ],
             target_language: None,
+            implies: vec![],
             form: None,
             refresh_action: None,
             fold_toggle_action: None,
@@ -3256,6 +3260,7 @@ impl Guest for Component {
             capabilities: ModeCapabilities::empty(),
             keymap: vec![],
             target_language: None,
+            implies: vec![],
             form: Some(FormSpec {
                 kind: FormKind::Compose,
                 submit: "org-capture-finalize".to_string(),
@@ -3445,6 +3450,7 @@ impl Guest for Component {
                 // foldable views had none.
             ],
             target_language: None,
+            implies: vec![],
             form: None,
             refresh_action: None,
             fold_toggle_action: None,
@@ -3509,6 +3515,7 @@ impl Guest for Component {
             capabilities: ModeCapabilities::empty(),
             keymap: Vec::new(),
             target_language: None,
+            implies: vec![],
             form: None,
             refresh_action: None,
             fold_toggle_action: None,
@@ -3545,6 +3552,7 @@ impl Guest for Component {
             // registry entry and a `:describe-mode` page saying so.
             keymap: vec![],
             target_language: None,
+            implies: vec![],
             form: None,
             refresh_action: None,
             fold_toggle_action: None,

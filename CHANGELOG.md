@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Builds against `lattice:plugin-host@0.11.x` (lattice-wit 0.11.0).
+
+### Build
+- **Needs lattice 0.10.14 or later.** Org builds against plugin API 0.11.0,
+  from crates.io; an older editor refuses the plugin and says the version it
+  needs. 0.11.0 lets a plugin mode switch other minor modes on
+  (`mode-declaration.implies`); none of org's modes does, so each declares
+  `implies: vec![]`.
+
 ## 0.8.0 — 2026-12-14
 
 Builds against `lattice:plugin-host@0.10.x` (lattice-wit 0.10.0).

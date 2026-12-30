@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 — 2026-12-30
 
 Builds against `lattice:plugin-host@0.12.x` (lattice-wit 0.12.0).
 

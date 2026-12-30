@@ -61,7 +61,11 @@ lattice-config = { path = "../../lattice/crates/lattice-config" }
 # registry builtins use, and resolve to real colours.
 lattice-theme = { path = "../../lattice/crates/lattice-theme" }
 lattice-grammar = { path = "../../lattice/crates/lattice-grammar" }
-lattice-host = { path = "../../lattice/crates/lattice-host" }
+# `deterministic-open`: an open waits for its file however long the read takes.
+# In a shipped editor a read slower than one frame shows an empty buffer in
+# `loading-mode`, with no major until the text lands, so a test that opens a
+# file and uses it at once would depend on how fast the machine is.
+lattice-host = { path = "../../lattice/crates/lattice-host", features = ["deterministic-open"] }
 lattice-keymap = { path = "../../lattice/crates/lattice-keymap" }
 lattice-mode = { path = "../../lattice/crates/lattice-mode" }
 lattice-plugin-host = { path = "../../lattice/crates/lattice-plugin-host" }

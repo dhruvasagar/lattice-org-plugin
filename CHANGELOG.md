@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+Builds against `lattice:plugin-host@0.12.x` (lattice-wit 0.12.0).
+
+### Added
+- **A lattice placement rule can say where exports open.** Everything an
+  export shows in the editor now names its source, `org.export`, so a rule
+  with `source = "org.export"` in `~/.config/lattice/layouts/rules.toml`
+  sends it to a side pane, say. A matching rule wins over
+  `org.export.open-in`; with none, exports open where that option says, as
+  before.
+
+### Build
+- **Needs lattice 0.10.16 or later.** Org builds against plugin API 0.12.0,
+  from crates.io; an older editor refuses the plugin and says the version it
+  needs.
+
 ## 0.9.0 — 2026-12-16
 
 Builds against `lattice:plugin-host@0.11.x` (lattice-wit 0.11.0).

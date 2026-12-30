@@ -66,8 +66,9 @@ fn the_component_carries_its_manifest() {
     assert_eq!(manifest.id, "org");
     assert_eq!(
         manifest.min_lattice,
-        Some((0, 10, 14)),
-        "plugin API 0.11.0 needs 0.10.14 (the history a picker source lists \
+        Some((0, 10, 16)),
+        "plugin API 0.12.0 needs 0.10.16 (a mode's implied minors 0.10.14, \
+         the history a picker source lists \
          0.10.13, the capture buffer's form 0.10.12; \
          the tags prompt's completion list \
          0.10.10, option \

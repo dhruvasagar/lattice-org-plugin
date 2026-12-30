@@ -115,6 +115,11 @@ shown beside the org file, and the cursor stays where you were typing.
 a new tab you are not switched to. A pane already showing the output is
 reused, so exporting again refreshes it in place.
 
+A lattice placement rule can put exports somewhere none of those reach, such
+as a pane along the bottom: match `source = "org.export"` in your
+`layouts/rules.toml` (`:help layout`). A rule that matches wins over
+`org.export.open-in`.
+
 ## PDF
 
 `l p` writes the `.tex`, then runs the steps you give in

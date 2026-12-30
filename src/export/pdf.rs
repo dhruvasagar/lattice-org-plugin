@@ -305,7 +305,9 @@ mod tests {
 
     use super::super::sink::{Place, Viewer};
     use super::*;
-    use crate::lattice::plugin_host::types::{DisplayBufferPayload, DisplaySource, DisplayTarget};
+    use crate::lattice::plugin_host::types::{
+        DisplayBufferPayload, DisplayContent, Placement, SplitOrientation,
+    };
 
     const EDITOR: Viewer = Viewer::Editor(Place::Vsplit);
 
@@ -437,8 +439,9 @@ mod tests {
         let done = on_finished(1003, Ok(()), &fake).unwrap_or_default();
         assert!(
             matches!(&done[0], Effect::DisplayBuffer(DisplayBufferPayload {
-                source: DisplaySource::File(p),
-                target: DisplayTarget::Vsplit,
+                content: DisplayContent::File(p),
+                placement: Placement::Split(SplitOrientation::Vertical),
+                ..
             }) if p == "/notes/plan.pdf"),
             "{done:?}"
         );

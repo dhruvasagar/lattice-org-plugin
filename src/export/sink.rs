@@ -24,9 +24,13 @@
 use super::pipeline::{file_name, Backend};
 use super::Host;
 use crate::lattice::plugin_host::types::{
-    ApplyEditPayload, DisplayBufferPayload, DisplaySource, DisplayTarget, Edit, EditKind, Effect,
-    FileAnchor, OpenSyntheticBufferPayload, Position, Range, WriteToFilePayload,
+    ApplyEditPayload, DisplayBufferPayload, DisplayContent, Edit, EditKind, Effect, FileAnchor,
+    OpenSyntheticBufferPayload, Placement, Position, Range, SplitOrientation, WriteToFilePayload,
 };
+
+/// What a lattice placement rule matches to send exports somewhere else. A
+/// matching rule wins over `org.export.open-in`.
+const SOURCE: &str = "org.export";
 
 /// Every backend, for the minors registered per backend.
 pub(crate) const BACKENDS: [Backend; 3] = [Backend::Html, Backend::Markdown, Backend::Latex];
@@ -78,11 +82,11 @@ pub(crate) enum Place {
 }
 
 impl Place {
-    fn target(self) -> DisplayTarget {
+    fn placement(self) -> Placement {
         match self {
-            Place::Split => DisplayTarget::Split,
-            Place::Vsplit => DisplayTarget::Vsplit,
-            Place::Tab => DisplayTarget::Tab,
+            Place::Split => Placement::Split(SplitOrientation::Horizontal),
+            Place::Vsplit => Placement::Split(SplitOrientation::Vertical),
+            Place::Tab => Placement::Tab,
         }
     }
 }
@@ -116,8 +120,9 @@ pub(crate) fn show(viewer: Viewer, path: &str) -> Effect {
     match viewer {
         Viewer::System => Effect::OpenExternalUri(path.to_string()),
         Viewer::Editor(place) => Effect::DisplayBuffer(DisplayBufferPayload {
-            source: DisplaySource::File(path.to_string()),
-            target: place.target(),
+            content: DisplayContent::File(path.to_string()),
+            placement: place.placement(),
+            source: Some(SOURCE.to_string()),
         }),
     }
 }
@@ -195,14 +200,15 @@ pub(crate) fn effects(
                 }));
             }
             out.push(Effect::DisplayBuffer(DisplayBufferPayload {
-                source: DisplaySource::Synthetic(OpenSyntheticBufferPayload {
+                content: DisplayContent::Synthetic(OpenSyntheticBufferPayload {
                     name: buffer_name(backend).to_string(),
                     mode_id: buffer_major(backend).to_string(),
                     content: Some(output),
                     cursor: None,
                     activate_minor: Some(output_mode(backend).to_string()),
                 }),
-                target: place.target(),
+                placement: place.placement(),
+                source: Some(SOURCE.to_string()),
             }));
             out.push(done);
             out
@@ -301,12 +307,13 @@ mod tests {
         assert!(viewer("editor", "window").unwrap_err().contains("`window`"));
     }
 
-    fn displayed_file(e: &Effect) -> Option<(&str, DisplayTarget)> {
+    fn displayed_file(e: &Effect) -> Option<(&str, Placement, Option<&str>)> {
         match e {
             Effect::DisplayBuffer(DisplayBufferPayload {
-                source: DisplaySource::File(path),
-                target,
-            }) => Some((path, *target)),
+                content: DisplayContent::File(path),
+                placement,
+                source,
+            }) => Some((path, *placement, source.as_deref())),
             _ => None,
         }
     }
@@ -323,9 +330,16 @@ mod tests {
         let [Effect::WriteToFile(_), shown, Effect::Echo(_)] = &out[..] else {
             panic!("{out:?}");
         };
-        assert_eq!(
-            displayed_file(shown),
-            Some(("/a/b.html", DisplayTarget::Vsplit))
+        assert!(
+            matches!(
+                displayed_file(shown),
+                Some((
+                    "/a/b.html",
+                    Placement::Split(SplitOrientation::Vertical),
+                    Some("org.export")
+                ))
+            ),
+            "{shown:?}"
         );
         let out = run(Sink::Open(Viewer::System), "x", &Output(None));
         assert!(matches!(&out[1], Effect::OpenExternalUri(u) if u == "/a/b.html"));
@@ -338,8 +352,9 @@ mod tests {
         let buffer = Sink::Buffer { place: Place::Tab };
         let out = run(buffer, "<p>one</p>\n", &Output(None));
         let [Effect::DisplayBuffer(DisplayBufferPayload {
-            source: DisplaySource::Synthetic(o),
-            target: DisplayTarget::Tab,
+            content: DisplayContent::Synthetic(o),
+            placement: Placement::Tab,
+            ..
         }), Effect::Echo(_)] = &out[..]
         else {
             panic!("{out:?}");
